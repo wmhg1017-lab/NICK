@@ -815,4 +815,721 @@ def build_main_workbook(
 
     sec_counts = {}
     for st in top20:
-        s =
+        s = st["sector"]
+        sec_counts.setdefault(s, [0, 0, 0])
+        sec_counts[s][0] += 1
+        if st["group"] == "A군(타점대기)":
+            sec_counts[s][1] += 1
+        elif st["group"] == "C군(CC추적)":
+            sec_counts[s][2] += 1
+    top_secs = sorted(sec_counts.items(), key=lambda x: (-x[1][0], -x[1][1]))[:7]
+    for idx, (sec_name, (tot, a_c, c_c)) in enumerate(top_secs, start=6):
+        ws0.cell(row=idx, column=7, value=sec_name)
+        ws0.cell(row=idx, column=8, value=tot)
+        ws0.cell(row=idx, column=9, value=a_c)
+        ws0.cell(row=idx, column=10, value=c_c)
+        ws0.cell(row=idx, column=11, value=f'=IF(I{idx}>=1,"건강(Green: A군출현)",IF(J{idx}>=2,"보통(Yellow: CC군집)","관찰(중립)"))')
+        style_range(ws0, 7, idx, 11, idx, font=FONT_DATA, fill=FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws0.cell(row=idx, column=7).alignment = ALIGN_L
+
+    ws0.merge_cells("A12:K12")
+    ws0["A12"] = f"2. 랠리 품질 9대 체크리스트 (Rally Quality Checklist — {target_date} 기준)"
+    style_range(ws0, 1, 12, 11, 12, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    ws0["A13"], ws0["B13"], ws0["C13"] = "No", "랠리 품질 검증 항목", "현재 판정 (드롭다운)"
+    ws0.merge_cells("D13:K13")
+    ws0["D13"] = f"판단 기준 및 {target_date} 시장 관찰 메모"
+    style_range(ws0, 1, 13, 11, 13, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    a_cnt = sum(1 for x in top20 if x["group"] == "A군(타점대기)")
+    rally_items = [
+        (1, "신규 돌파의 후속 강세 유지", "충족(Met)" if a_cnt >= 2 else "형성중(Forming)", f"{target_date} {market_kr} A군(52주 신고가 근접 정배열) {a_cnt}종목 출현"),
+        (2, "FTD 이후 52주 신고가 > 신저가 지속", "형성중(Forming)", f"코스피 {k_last['close']:,.2f}({k_chg:+.2f}%) · 코스닥 {q_last['close']:,.2f}({q_chg:+.2f}%) 마감"),
+        (3, "유동성 복귀에 따른 일간 변동폭 축소", "미충족(Not Met)", "개별 주도주 일중 변동성(ADR) 점검 필요"),
+        (4, "고성장 그룹의 시장 주도", "충족(Met)" if a_cnt >= 1 else "형성중(Forming)", f"당일 상위 업종: {', '.join([x[0] for x in top_secs[:3]])}"),
+        (5, "오버나잇 갭 1% 미만 축소", "형성중(Forming)", "지수 시초가 갭 안정 여부 지속 점검"),
+        (6, "결정적인 주봉 양봉 (Decisive Candle)", "충족(Met)" if (k_chg > 0 and q_chg > 0) else "형성중(Forming)", f"{target_date} 지수 종가 흐름 반영"),
+        (7, "주도 성장 섹터의 30주선 회복 및 유지", "충족(Met)", "주도 섹터 내 150일선(30주선) 상회 유지 여부 점검"),
+        (8, "하락 주도 섹터 20일선(4주선) 돌파", "형성중(Forming)", "주요 하락 업종 단기 추세 전환 테스트 구간"),
+        (9, "약세(눌림) 시 즉각적인 매수 유입", "형성중(Forming)", "장중 눌림목 지지 및 스트레스 테스트 지속 관찰"),
+    ]
+    for idx, (no, title, st_val, memo) in enumerate(rally_items, start=14):
+        ws0[f"A{idx}"], ws0[f"B{idx}"], ws0[f"C{idx}"] = no, title, st_val
+        ws0.merge_cells(f"D{idx}:K{idx}")
+        ws0[f"D{idx}"] = memo
+        style_range(ws0, 1, idx, 11, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws0[f"A{idx}"].alignment = ALIGN_C
+        ws0[f"C{idx}"].alignment = ALIGN_C
+        ws0[f"C{idx}"].fill = FILL_YELLOW
+        ws0.row_dimensions[idx].height = 22
+
+    ws0.merge_cells("A24:K24")
+    ws0["A24"] = "3. 5단계 포스처(Posture) & 점진적 노출(Progressive Exposure) 기준표"
+    style_range(ws0, 1, 24, 11, 24, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    ws0["A25"], ws0["B25"], ws0["C25"], ws0["D25"] = "포스처 단계", "신호등", "권장 노출도", "허용 리스크"
+    ws0.merge_cells("E25:K25")
+    ws0["E25"] = "핵심 실행 전술"
+    style_range(ws0, 1, 25, 11, 25, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+    postures = [
+        ("Step 1: Defensive", "RED", "0% ~ 10%", "0% (중단)", "현금 90~100%, Open Heat 2%↓, 약세장 RS 리스트 추적 전용"),
+        ("Step 2: Testing", "YELLOW", "15% ~ 35%", "0.5R", "초기 반등/휩소 구간: 돌파 추격 금지, 주도 섹터 수축·눌림 파일럿"),
+        ("Step 3: Building", "GREEN", "40% ~ 60%", "0.75~1.0R", "+1R 쿠션 확보 & 스트레스 테스트 통과 시 핵심 주도주 비중 확대"),
+        ("Step 4: Pressing", "GREEN", "65% ~ 85%", "1.0R", "브레드스 확산 확인: 정피라미드 불타기 & 20일/50일선 트레일링"),
+        ("Step 5: Full Offense", "GREEN", "90% ~ 100%", "1.0R", "강한 추세 극대화 (Open Heat 5%↓, 7~8ATR 과열 시 강세 분할 익절)"),
+    ]
+    for idx, (step, sig, exp, rsk, tact) in enumerate(postures, start=26):
+        ws0[f"A{idx}"], ws0[f"B{idx}"], ws0[f"C{idx}"], ws0[f"D{idx}"] = step, sig, exp, rsk
+        ws0.merge_cells(f"E{idx}:K{idx}")
+        ws0[f"E{idx}"] = tact
+        style_range(ws0, 1, idx, 11, idx, font=FONT_BOLD if idx == 27 else FONT_DATA, fill=PatternFill("solid", fgColor=YELLOW_BG) if idx == 27 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws0[f"A{idx}"].alignment = ALIGN_L
+        ws0[f"E{idx}"].alignment = ALIGN_L
+        ws0.row_dimensions[idx].height = 22
+
+    dv_r = DataValidation(type="list", formula1='"충족(Met),형성중(Forming),미충족(Not Met)"', allow_blank=True)
+    ws0.add_data_validation(dv_r)
+    dv_r.add("C14:C22")
+    for i, w in enumerate([28, 22, 18, 16, 16, 4, 24, 10, 10, 10, 22], start=1):
+        ws0.column_dimensions[get_column_letter(i)].width = w
+    ws0.freeze_panes = "A3"
+
+    # --- Sheet 1: 1_일일스크리닝_MMDD ---
+    ws1 = wb.create_sheet(sheet1_name)
+    ws1.merge_cells("A1:AA1")
+    ws1["A1"] = f"추세추종 v3 — {target_date} 정규장 종가 기준 {market_kr} 상승률 TOP 20 스크리닝 ({sheet1_name})"
+    style_range(ws1, 1, 1, 27, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws1.row_dimensions[1].height = 30
+
+    ex_summary = ", ".join([f"{x['name']}({x['reason']})" for x in excluded_log[:6]])
+    if len(excluded_log) > 6:
+        ex_summary += f" 외 {len(excluded_log)-6}종목"
+    ws1.merge_cells("A2:T2")
+    ws1["A2"] = f"기준: 네이버 증권 {market_kr} 정규장 상승률 TOP 20 (제외 {len(excluded_log)}종목 순차 대체: {ex_summary or '없음'}) | 계좌 10,000,000원(비중상한 25%, Step 2 0.5R)"
+    style_range(ws1, 1, 2, 20, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+
+    ws1.merge_cells("U2:AA2")
+    ws1["U2"] = '="현재 시장 모드: "&\'0_시장진단_포스처\'!B10'
+    style_range(ws1, 21, 2, 27, 2, font=Font(name="Malgun Gothic", size=9.5, bold=True, color=YELLOW_TXT), fill=PatternFill("solid", fgColor=YELLOW_BG), alignment=ALIGN_C)
+    ws1.row_dimensions[2].height = 24
+
+    ws1.merge_cells("A3:P3"); ws1["A3"] = f"1. {target_date} {market_kr} 상승률 TOP 20 & 4분류 (A군 / B군 / C군 / 탈락)"
+    style_range(ws1, 1, 3, 16, 3, font=FONT_SEC, fill=FILL_SEC, border=BORDER_ALL, alignment=ALIGN_L)
+    ws1.merge_cells("Q3:U3"); ws1["Q3"] = "2. ★ 4대 선별지표 (50거래일 실측)"
+    style_range(ws1, 17, 3, 21, 3, font=FONT_SEC, fill=PatternFill("solid", fgColor=BLUE_BG), border=BORDER_ALL, alignment=ALIGN_C)
+    ws1.merge_cells("V3:AA3"); ws1["V3"] = "3. 조건부 타점 · 8% 리스크 & 최종 진입 판정"
+    style_range(ws1, 22, 3, 27, 3, font=FONT_SEC, fill=PatternFill("solid", fgColor=GREEN_BG), border=BORDER_ALL, alignment=ALIGN_C)
+
+    headers_s1 = [
+        "기준일", "종목코드", "종목명", "시장", "테마/섹터",
+        "종가(원)", "등락률", "고가(원)", "저가(원)", "52주 고가",
+        "거래대금\n(통합,억원)", "52주 고점대비\n(수식)", "당일 DCR\n(수식)", "정배열\n(50>150)", "신규상장\n2주내",
+        "자동 분류\n(수식)", "ADR%\n(20일)", "U/D Vol\n(50일)", "RSNH\n(26주)", "50일선 ATR\n이격도",
+        "지표점수\n(수식)", "예상 진입가\n(원)", "예상 손절가\n(원)", "예상 손절폭\n(수식)", "최종 진입 판정\n(수식)",
+        "수급 · 섹터 · 타점 전략 메모", "등급/패턴"
+    ]
+    for ci, h in enumerate(headers_s1, start=1):
+        ws1.cell(row=4, column=ci, value=h)
+    style_range(ws1, 1, 4, 27, 4, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+    ws1.row_dimensions[4].height = 30
+
+    for idx in range(5, 25):
+        pos = idx - 5
+        if pos < len(top20):
+            st = top20[pos]
+            ws1.cell(row=idx, column=1, value=st["date"])
+            ws1.cell(row=idx, column=2, value=st["code"])
+            ws1.cell(row=idx, column=3, value=st["name"])
+            ws1.cell(row=idx, column=4, value=st["market"])
+            ws1.cell(row=idx, column=5, value=st["sector"])
+            ws1.cell(row=idx, column=6, value=st["close"]).number_format = "#,##0"
+            ws1.cell(row=idx, column=7, value=st["chg_pct"]).number_format = "+0.0%;-0.0%;0.0%"
+            ws1.cell(row=idx, column=8, value=st["high"]).number_format = "#,##0"
+            ws1.cell(row=idx, column=9, value=st["low"]).number_format = "#,##0"
+            ws1.cell(row=idx, column=10, value=st["high52"]).number_format = "#,##0"
+            ws1.cell(row=idx, column=11, value=st["tv_eok"]).number_format = "#,##0.0"
+            ws1.cell(row=idx, column=14, value=st["aligned"])
+            ws1.cell(row=idx, column=15, value=st["ipo_2w"])
+            if st["group"] == "A군(타점대기)":
+                ws1.cell(row=idx, column=17, value=st["adr20"]).number_format = "0.0%"
+                ws1.cell(row=idx, column=18, value=st["ud_vol"]).number_format = "0.00"
+                ws1.cell(row=idx, column=19, value=st["rsnh"])
+                ws1.cell(row=idx, column=20, value=st["atr_ext"]).number_format = '0.00"배"'
+            if st["entry_p"] is not None:
+                ws1.cell(row=idx, column=22, value=st["entry_p"]).number_format = "#,##0"
+                ws1.cell(row=idx, column=23, value=st["stop_p"]).number_format = "#,##0"
+            ws1.cell(row=idx, column=26, value=st["memo"])
+            ws1.cell(row=idx, column=27, value=st["pattern"])
+
+        ws1.cell(row=idx, column=12, value=f'=IF(J{idx}="","",(F{idx}-J{idx})/J{idx})').number_format = "0.0%"
+        ws1.cell(row=idx, column=13, value=f'=IF(F{idx}="","",IF(H{idx}=I{idx},1,(F{idx}-I{idx})/(H{idx}-I{idx})))').number_format = "0.0%"
+        ws1.cell(row=idx, column=16, value=f'=IF(C{idx}="","",IF(OR(F{idx}<2000,K{idx}<50,M{idx}<0.4),"탈락",IF(O{idx}="Y","B군(신규상장관찰)",IF(AND(L{idx}>=-0.25,N{idx}="Y"),"A군(타점대기)",IF(K{idx}>=100,"C군(CC추적)","탈락")))))')
+        ws1.cell(row=idx, column=21, value=f'=IF(C{idx}="","",IF(AND(ISNUMBER(Q{idx}),Q{idx}>=0.035,Q{idx}<=0.08),1,0)+IF(AND(ISNUMBER(R{idx}),R{idx}>=1.2),1,0)+IF(S{idx}="Y",1,0)+IF(AND(ISNUMBER(T{idx}),T{idx}<=5),1,0)&"/4")')
+        ws1.cell(row=idx, column=24, value=f'=IF(OR(V{idx}="",W{idx}=""),"",(V{idx}-W{idx})/V{idx})').number_format = "0.0%"
+        ws1.cell(row=idx, column=25, value=f'=IF(P{idx}="","",IF(P{idx}="탈락","탈락제외",IF(P{idx}="B군(신규상장관찰)","B군관찰(첫베이스대기)",IF(P{idx}="C군(CC추적)","CC관찰(매수보류)",IF(OR(X{idx}>0.08,AND(ISNUMBER(T{idx}),T{idx}>7)),"추격금지(리스크/과열)",IF(COUNTA(Q{idx}:T{idx})<4,"1차통과(지표확인)",IF(VALUE(LEFT(U{idx},1))>=3,"최우선진입(S)",IF(VALUE(LEFT(U{idx},1))=2,"진입가능(A)","보류(지표미달)"))))))))')
+
+        style_range(ws1, 1, idx, 27, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws1.cell(row=idx, column=3).alignment = ALIGN_L
+        ws1.cell(row=idx, column=3).font = FONT_BOLD
+        ws1.cell(row=idx, column=5).alignment = ALIGN_L
+        ws1.cell(row=idx, column=26).alignment = ALIGN_L
+        for nc in [6, 7, 8, 9, 10, 11, 12, 13, 22, 23, 24]:
+            ws1.cell(row=idx, column=nc).alignment = ALIGN_R
+        ws1.row_dimensions[idx].height = 24
+
+    ws1.conditional_formatting.add("P5:P24", CellIsRule(operator="equal", formula=['"A군(타점대기)"'], fill=PatternFill("solid", fgColor=GREEN_BG), font=Font(bold=True, color=GREEN_TXT)))
+    ws1.conditional_formatting.add("P5:P24", CellIsRule(operator="equal", formula=['"B군(신규상장관찰)"'], fill=PatternFill("solid", fgColor=BLUE_BG), font=Font(bold=True, color=BLUE_TXT)))
+    ws1.conditional_formatting.add("P5:P24", CellIsRule(operator="equal", formula=['"C군(CC추적)"'], fill=PatternFill("solid", fgColor=YELLOW_BG), font=Font(bold=True, color=YELLOW_TXT)))
+    ws1.conditional_formatting.add("P5:P24", CellIsRule(operator="equal", formula=['"탈락"'], fill=PatternFill("solid", fgColor=GRAY_BG), font=Font(color=GRAY_TXT)))
+
+    ws1.merge_cells("A26:AA26"); ws1["A26"] = "4. 추세추종 v3 전체 등급 · 패턴 주석표"
+    style_range(ws1, 1, 26, 27, 26, font=FONT_SEC, fill=FILL_SEC, border=BORDER_ALL, alignment=ALIGN_L)
+    ws1.merge_cells("A27:C27"); ws1["A27"] = "등급/패턴 코드"
+    ws1.merge_cells("D27:F27"); ws1["D27"] = "패턴 명칭"
+    ws1.merge_cells("G27:P27"); ws1["G27"] = "핵심 구조 및 판별 기준"
+    ws1.merge_cells("Q27:AA27"); ws1["Q27"] = "매수 트리거 · 대응 전략"
+    style_range(ws1, 1, 27, 27, 27, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    legends = [
+        ("A-IW", "인사이드 위크 (Inside Week)", "직전 강한 주봉 양봉 범위 내 수축 + 거래량 감소 + WCR 50%↑", "고점 상향 돌파 시 진입, 저점 이탈 시 손절(8% 한도)"),
+        ("A-3WT", "3주 타이트 (3-Weeks Tight)", "3주 연속 주봉 종가 격차 2.5% 이내 밀집 + 50일선(10주선) 위 지지", "3주 수축 최고점 거래량 동반 돌파 시 진입"),
+        ("A-재시험", "저항→지지 전환 (S/R Flip)", "돌파 후 거래량 감소하며 기존 피봇 및 20일/50일선 재시험", "피봇 지지 반등 양봉 또는 직전 고점 돌파 시 진입"),
+        ("B-신규상장", "신규상장 관찰 (IPO 베이스)", "상장 2주 이내 극고변동성 종목", "즉시 진입 금지, 첫 베이스 형성 관찰"),
+        ("C-CC1단계", "성격 변화 1단계", "고점 대비 -25% 초과 역배열 + 거래대금 100억↑ 대량 반등", "즉시 매수 금지, 주봉 저점 높이기(HL) 추적"),
+        ("C-CC승격", "성격 변화 승격 관심", "50일선>150일선 전환 + 대량 거래 반등 (고점 -25% 접근 대기)", "A군 승격 및 첫 지지선 반등 시 진입"),
+        ("탈락-유동성/저가", "1차 즉시 탈락 컷", "주가 2,000원 미만 또는 거래대금 50억 미만", "매매 및 차트 재확인 제외"),
+        ("탈락-윗꼬리(DCR)", "긴 윗꼬리 탈락 컷", "당일 종가위치(DCR) 40% 미만 분배형 캔들", "추격 매수 금지 및 제외"),
+        ("탈락-역배열", "역배열·단발성 급등", "정배열 미충족 및 거래대금 100억 미만 단발성 급등", "제외"),
+    ]
+    for idx, (c_l, n_l, d_l, s_l) in enumerate(legends, start=28):
+        ws1.merge_cells(f"A{idx}:C{idx}"); ws1[f"A{idx}"] = c_l
+        ws1.merge_cells(f"D{idx}:F{idx}"); ws1[f"D{idx}"] = n_l
+        ws1.merge_cells(f"G{idx}:P{idx}"); ws1[f"G{idx}"] = d_l
+        ws1.merge_cells(f"Q{idx}:AA{idx}"); ws1[f"Q{idx}"] = s_l
+        style_range(ws1, 1, idx, 27, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws1[f"A{idx}"].alignment = ALIGN_C
+        ws1[f"A{idx}"].font = FONT_BOLD
+        ws1.row_dimensions[idx].height = 22
+
+    for i, w in enumerate([11, 9, 17, 9, 16, 10, 8, 10, 10, 11, 13, 11, 9, 9, 8, 16, 10, 10, 8, 10, 8, 11, 11, 10, 18, 52, 15], start=1):
+        ws1.column_dimensions[get_column_letter(i)].width = w
+    ws1.freeze_panes = "D5"
+    ws1.auto_filter.ref = "A4:AA24"
+
+    # --- Sheet 2: 매매일지_YYYYMM ---
+    ws2 = wb.create_sheet(journal_name)
+    ws2.merge_cells("A1:U1")
+    ws2["A1"] = f"추세추종 v3 — 실전 매매일지 & 1% 사이징(25% 상한) · Open Heat 관리 ({journal_name} · {target_date} 기준)"
+    style_range(ws2, 1, 1, 21, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws2.row_dimensions[1].height = 30
+
+    ws2.merge_cells("A2:U2")
+    ws2["A2"] = "원칙: 편입 종목은 청산 후에도 삭제하지 않고 누적 보존합니다. 기준 계좌총액 10,000,000원 (Step 2 0.5R=50,000원 / 기본 1R=100,000원, 25% 비중 상한=2,500,000원)."
+    style_range(ws2, 1, 2, 21, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+
+    headers_s2 = [
+        "No", "진입일", "청산일\n(보유시 공란)", "종목명", "등급/패턴",
+        "진입당시\n계좌총액(원)", "허용 리스크\n(%)", "진입가\n(평단)", "초기 손절가\n(-7.5% 수식)", "초기 손절폭\n(수식)",
+        "권장 매수수량\n(1R·25%상한)", "실제 매수\n수량(주)", "총 매수금액\n(수식)", "현재가 /\n청산가", "현재 트레일링\n스탑(갱신)",
+        "보유 상태\n(실제/가상)", "평가·실현\n손익(원)", "수익률\n(수식)", "R배수\n(손익비)", "열린 리스크\nOpen Heat(원)",
+        "1차 목표가\n(50일선+7ATR)"
+    ]
+    for ci, h in enumerate(headers_s2, start=1):
+        ws2.cell(row=4, column=ci, value=h)
+    style_range(ws2, 1, 4, 21, 4, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+    ws2.row_dimensions[4].height = 32
+
+    for r in range(5, 105):
+        ws2.cell(row=r, column=9, value=krx_sl_formula(r)).number_format = "#,##0"
+        ws2.cell(row=r, column=10, value=f'=IF(OR(H{r}="",I{r}=""),"",(H{r}-I{r})/H{r})').number_format = "0.0%"
+        ws2.cell(row=r, column=11, value=f'=IF(OR(A{r}="",H{r}="",I{r}="",H{r}<=I{r}),"",MIN(INT((F{r}*G{r})/(H{r}-I{r})),INT((F{r}*0.25)/H{r})))').number_format = "#,##0"
+        ws2.cell(row=r, column=13, value=f'=IF(OR(H{r}="",L{r}=""),"",H{r}*L{r})').number_format = "#,##0"
+        ws2.cell(row=r, column=15, value=f'=IF(I{r}="","",I{r})').number_format = "#,##0"
+        ws2.cell(row=r, column=17, value=f'=IF(OR(H{r}="",L{r}="",N{r}=""),"",(N{r}-H{r})*L{r})').number_format = "+#,##0;-#,##0;0"
+        ws2.cell(row=r, column=18, value=f'=IF(OR(H{r}="",N{r}=""),"",(N{r}-H{r})/H{r})').number_format = "+0.0%;-0.0%;0.0%"
+        ws2.cell(row=r, column=19, value=f'=IF(OR(H{r}="",I{r}="",N{r}="",H{r}<=I{r}),"",(N{r}-H{r})/(H{r}-I{r}))').number_format = '+0.00"R";-0.00"R";0.00"R"'
+        ws2.cell(row=r, column=20, value=f'=IF(P{r}="보유중",MAX(0,(H{r}-O{r})*L{r}),IF(A{r}="","",0))').number_format = "#,##0"
+
+    for idx, e in enumerate(journal_entries, start=5):
+        ws2.cell(row=idx, column=1, value=e["no"])
+        ws2.cell(row=idx, column=2, value=e["entry_date"])
+        if e["exit_date"]:
+            ws2.cell(row=idx, column=3, value=e["exit_date"])
+        ws2.cell(row=idx, column=4, value=e["name"])
+        ws2.cell(row=idx, column=5, value=e["pattern"])
+        ws2.cell(row=idx, column=6, value=e["acct"]).number_format = "#,##0"
+        ws2.cell(row=idx, column=7, value=e["risk_pct"]).number_format = "0.0%"
+        ws2.cell(row=idx, column=8, value=e["entry_p"]).number_format = "#,##0"
+        ws2.cell(row=idx, column=12, value=e["qty"]).number_format = "#,##0"
+        ws2.cell(row=idx, column=14, value=e["cur_p"]).number_format = "#,##0"
+        ws2.cell(row=idx, column=16, value=e["status"])
+        ws2.cell(row=idx, column=21, value=e["target1"]).number_format = "#,##0"
+        style_range(ws2, 1, idx, 21, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws2.cell(row=idx, column=4).alignment = ALIGN_L
+        ws2.cell(row=idx, column=4).font = FONT_BOLD
+        for nc in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21]:
+            ws2.cell(row=idx, column=nc).alignment = ALIGN_R
+        ws2.row_dimensions[idx].height = 23
+
+    dv_st = DataValidation(type="list", formula1='"보유중,청산,미보유,가상청산"', allow_blank=True)
+    ws2.add_data_validation(dv_st)
+    dv_st.add("P5:P104")
+    for i, w in enumerate([6, 12, 12, 15, 11, 14, 10, 11, 12, 10, 12, 10, 13, 11, 12, 11, 13, 10, 10, 13, 13], start=1):
+        ws2.column_dimensions[get_column_letter(i)].width = w
+    ws2.freeze_panes = "E5"
+
+    # --- Sheet 3: 3_피드백_대시보드 ---
+    ws3 = wb.create_sheet("3_피드백_대시보드")
+    ws3.merge_cells("A1:E1")
+    ws3["A1"] = f"추세추종 v3 — 계좌 피드백 · 5단계 포스처 · {target_date} {market_kr} TOP 20 대시보드"
+    style_range(ws3, 1, 1, 5, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws3.row_dimensions[1].height = 30
+
+    ws3.merge_cells("A2:E2")
+    ws3["A2"] = f"시트 0(시장진단) · 시트 1({target_date} {market_kr} TOP 20) · {journal_name} 실시간 연동"
+    style_range(ws3, 1, 2, 5, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+
+    ws3.merge_cells("A4:E4")
+    ws3["A4"] = f"1. 계좌 피드백 & 통합 포스처 자동 판정 ({target_date} 기준)"
+    style_range(ws3, 1, 4, 5, 4, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+
+    fb_rows = [
+        ("현재 총 계좌 평가액 (수동입력)", ACCOUNT_EQUITY, '#,##0"원"', "매주 금요일 또는 진입 전 갱신", True),
+        ("현재 보유 종목 수 (실제 보유)", f'=COUNTIF(\'{journal_name}\'!P5:P104,"보유중")', '0"종목"', "실제 보유중 종목 수 (가상 추적 미보유 별도)", False),
+        ("현재 주식 투입 비중 (노출도)", f'=IF(B5=0,0,SUMIFS(\'{journal_name}\'!M5:M104,\'{journal_name}\'!P5:P104,"보유중")/B5)', "0.0%", "Step 2(Testing) 권장 노출도 15~35%", False),
+        ("계좌 전체 열린 리스크 (Open Heat)", f'=IF(B5=0,0,SUM(\'{journal_name}\'!T5:T104)/B5)', "0.00%", "전 종목 동시 손절 시 타격률 (5% 이하 필수)", False),
+        ("보유 종목 평균 R배수", f'=IFERROR(AVERAGEIF(\'{journal_name}\'!P5:P104,"보유중",\'{journal_name}\'!S5:S104),0)', '+0.00"R";-0.00"R";0.00"R"', "기존 포지션 수익 쿠션 (+1R 이상 양호)", False),
+        ("최근 3주 청산 누적 R배수", f'=SUMIF(\'{journal_name}\'!P5:P104,"청산",\'{journal_name}\'!S5:S104)', '+0.00"R";-0.00"R";0.00"R"', "최근 시장의 보상 여부 (-2R 이하 경계)", False),
+        ("시장 환경 실행 모드 (시트 0 연동)", "='0_시장진단_포스처'!B10", "@", "랠리 품질 9대 점수 & 스트레스 테스트 결과", False),
+        ("계좌 피드백 신호등 (자동 판정)", '=IF(OR(B10<=-2,B9<=-0.5),"RED (방어: 신규매수 중단)",IF(AND(B9>=1,B10>=0),"GREEN (확장: 1.0R 정상)","YELLOW (중립: 0.5R 파일럿)"))', "@", "내 계좌가 보상을 받고 있는가 (Feedback Loop)", False),
+        ("★ 최종 권장 포스처 (Step 1~5)", '=IF(OR(LEFT(B11,4)="RS추적",LEFT(B12,3)="RED"),"Step 1: Defensive (노출 0~10% · 매수중단)",IF(AND(LEFT(B11,4)="공격모드",LEFT(B12,5)="GREEN"),"Step 3~4: Building~Pressing (노출 40~85% · 1.0R)","Step 2: Testing (노출 15~35% · 0.5R 파일럿)"))', "@", "시트 0 시장환경과 계좌 피드백 교차 판정", False),
+    ]
+    for idx, (lbl, val, nfmt, note, is_inp) in enumerate(fb_rows, start=5):
+        ws3[f"A{idx}"], ws3[f"B{idx}"] = lbl, val
+        ws3[f"B{idx}"].number_format = nfmt
+        ws3.merge_cells(f"C{idx}:E{idx}"); ws3[f"C{idx}"] = note
+        style_range(ws3, 1, idx, 5, idx, font=FONT_BOLD if idx == 13 else FONT_DATA, fill=FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws3[f"B{idx}"].alignment = ALIGN_C
+        if is_inp:
+            ws3[f"B{idx}"].fill = FILL_YELLOW
+        elif idx in (12, 13):
+            ws3[f"B{idx}"].fill = PatternFill("solid", fgColor=YELLOW_BG)
+            ws3[f"B{idx}"].font = Font(name="Malgun Gothic", size=9.5, bold=True, color=YELLOW_TXT)
+        ws3.row_dimensions[idx].height = 23
+
+    ws3.merge_cells("A15:E15")
+    ws3["A15"] = f"2. {target_date} {market_kr} 상승률 TOP 20 4분류 현황 (자동 연동)"
+    style_range(ws3, 1, 15, 5, 15, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    for ci, h in enumerate(["분류 등급", "종목 수", "구성 비중", "핵심 행동 지침", f"{target_date} 주요 종목"], start=1):
+        ws3.cell(row=16, column=ci, value=h)
+    style_range(ws3, 1, 16, 5, 16, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    def names_by_grp(grp_label):
+        ns = [x["name"] for x in top20 if x["group"] == grp_label]
+        return ", ".join(ns[:6]) + (f" 외 {len(ns)-6}종목" if len(ns) > 6 else "") if ns else "없음"
+
+    cats = [
+        ("A군(타점대기)", "A_타점대기 폴더 · 4대 지표 및 4시트 개별 파일 확인", names_by_grp("A군(타점대기)")),
+        ("B군(신규상장관찰)", "극고변동 신규상장주 · 첫 베이스 형성 전 진입 보류", names_by_grp("B군(신규상장관찰)")),
+        ("C군(CC추적)", "C_CC추적 폴더 · 주말 주봉 저점 높이기(HL) 확인", names_by_grp("C군(CC추적)")),
+        ("탈락", "유동성/저가/긴윗꼬리 즉시 제외 · 차트 재확인 금지", names_by_grp("탈락")),
+    ]
+    for idx, (cat, guide, ex) in enumerate(cats, start=17):
+        ws3.cell(row=idx, column=1, value=cat)
+        ws3.cell(row=idx, column=2, value=f'=COUNTIF(\'{sheet1_name}\'!P5:P24,"{cat}")').number_format = '0"개"'
+        ws3.cell(row=idx, column=3, value=f'=IF(COUNTA(\'{sheet1_name}\'!C5:C24)=0,0,B{idx}/COUNTA(\'{sheet1_name}\'!C5:C24))').number_format = "0.0%"
+        ws3.cell(row=idx, column=4, value=guide)
+        ws3.cell(row=idx, column=5, value=ex)
+        style_range(ws3, 1, idx, 5, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws3.cell(row=idx, column=1).font = FONT_BOLD
+        ws3.cell(row=idx, column=2).alignment = ALIGN_C
+        ws3.cell(row=idx, column=3).alignment = ALIGN_C
+        ws3.row_dimensions[idx].height = 24
+
+    ws3.merge_cells("A23:E23")
+    ws3["A23"] = f"3. {target_date} {market_kr} TOP 20 상위 업종/테마 군집"
+    style_range(ws3, 1, 23, 5, 23, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    for ci, h in enumerate(["업종/테마", "출현 종목 수", "A·B군 수", "C군 수", f"{target_date} 포함 종목"], start=1):
+        ws3.cell(row=24, column=ci, value=h)
+    style_range(ws3, 1, 24, 5, 24, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    for idx, (sec_name, _) in enumerate(top_secs[:5], start=25):
+        sec_stocks = [x["name"] for x in top20 if x["sector"] == sec_name]
+        ws3.cell(row=idx, column=1, value=sec_name)
+        ws3.cell(row=idx, column=2, value=f'=COUNTIF(\'{sheet1_name}\'!E5:E24,"{sec_name}")').number_format = '0"개"'
+        ws3.cell(row=idx, column=3, value=f'=COUNTIFS(\'{sheet1_name}\'!E5:E24,"{sec_name}",\'{sheet1_name}\'!P5:P24,"A군(타점대기)")+COUNTIFS(\'{sheet1_name}\'!E5:E24,"{sec_name}",\'{sheet1_name}\'!P5:P24,"B군(신규상장관찰)")').number_format = '0"개"'
+        ws3.cell(row=idx, column=4, value=f'=COUNTIFS(\'{sheet1_name}\'!E5:E24,"{sec_name}",\'{sheet1_name}\'!P5:P24,"C군(CC추적)")').number_format = '0"개"'
+        ws3.cell(row=idx, column=5, value=", ".join(sec_stocks))
+        style_range(ws3, 1, idx, 5, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws3.cell(row=idx, column=1).font = FONT_BOLD
+        ws3.cell(row=idx, column=5).alignment = ALIGN_L
+        ws3.row_dimensions[idx].height = 24
+
+    ch1 = BarChart()
+    ch1.type = "col"; ch1.style = 10; ch1.legend = None
+    ch1.title = f"{target_date} {market_kr} TOP 20 4분류 분포"
+    ch1.y_axis.title = "종목 수"
+    ch1.add_data(Reference(ws3, min_col=2, min_row=16, max_row=20), titles_from_data=True)
+    ch1.set_categories(Reference(ws3, min_col=1, min_row=17, max_row=20))
+    ch1.width, ch1.height = 14, 8.5
+    ws3.add_chart(ch1, "G4")
+
+    if top_secs:
+        ch2 = BarChart()
+        ch2.type = "col"; ch2.style = 11; ch2.legend = None
+        ch2.title = f"{target_date} {market_kr} TOP 20 상위 업종 군집"
+        ch2.y_axis.title = "종목 수"
+        max_r_sec = 24 + min(len(top_secs), 5)
+        ch2.add_data(Reference(ws3, min_col=2, min_row=24, max_row=max_r_sec), titles_from_data=True)
+        ch2.set_categories(Reference(ws3, min_col=1, min_row=25, max_row=max_r_sec))
+        ch2.width, ch2.height = 14, 8.5
+        ws3.add_chart(ch2, "G19")
+
+    for i, w in enumerate([26, 26, 12, 34, 52], start=1):
+        ws3.column_dimensions[get_column_letter(i)].width = w
+    ws3.freeze_panes = "A3"
+
+    # --- Sheet 4: 4_실전_체크리스트 ---
+    ws4 = wb.create_sheet("4_실전_체크리스트")
+    ws4.merge_cells("A1:G1")
+    ws4["A1"] = f"추세추종 v3 — 5대 실전 체크리스트 & 규율 점검표 ({target_date} · {market_kr})"
+    style_range(ws4, 1, 1, 7, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws4.row_dimensions[1].height = 30
+    ws4.merge_cells("A2:G2")
+    ws4["A2"] = "각 시점별 [E열 점검 상태] 드롭다운을 '완료'로 변경해 규율을 점검하세요."
+    style_range(ws4, 1, 2, 7, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+
+    for ci, h in enumerate(["체크리스트 구분", "번호", "체크 항목", "실행 기준", "점검 상태", "최근 점검일", "비고"], start=1):
+        ws4.cell(row=4, column=ci, value=h)
+    style_range(ws4, 1, 4, 7, 4, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    daily_checks = [
+        ("① 매수 직전 30초 관문", "1-1", "5단계 포스처 및 피드백 신호등 확인", "Step 1 중단, Step 2 0.5R 파일럿만 허용", "미완료", "", ""),
+        ("① 매수 직전 30초 관문", "1-2", "초기 손절 폭 8% 이내 & 50일선 7ATR 이격 검증", "초과 시 추격 매수 금지", "미완료", "", ""),
+        ("② 매일 장마감 5분 TOP 20", "2-1", "1차 탈락 컷(2,000원/50억/DCR 40%) 적용", f"{target_date} {market_kr} 자동 필터링 완료", "완료", target_date, ""),
+        ("② 매일 장마감 5분 TOP 20", "2-2", "제외 대상(우선주/관리/경고/ETF/스팩) 대체", f"{len(excluded_log)}종목 제외 및 순차 대체 완료", "완료", target_date, ""),
+        ("② 매일 장마감 5분 TOP 20", "2-3", "A군 4대 선별지표(ADR/U/D/RSNH/ATR) 산출", f"당일 A군 {a_cnt}종목 산출 완료", "완료", target_date, ""),
+        ("③ 금요일 15분 주봉 점검", "3-1", "20일선/50일선 주봉 종가 이탈 및 스탑 상향", "금요일 마감 전 2단계 청산 실행", "미완료", "", ""),
+        ("④ 주말 30분 스크리닝", "4-1", "랠리 품질 9대 채점 & C군 승격 심사", "주봉 HL 확인 종목만 A군 승격", "미완료", "", ""),
+        ("⑤ 월말 20분 복기", "5-1", "패턴별 R배수 & 2아웃 종목 격리 감사", "규율 위반 손절 원인 교정", "미완료", "", ""),
+    ]
+    for idx, row_c in enumerate(daily_checks, start=5):
+        for ci, val in enumerate(row_c, start=1):
+            ws4.cell(row=idx, column=ci, value=val)
+        style_range(ws4, 1, idx, 7, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws4.cell(row=idx, column=2).alignment = ALIGN_C
+        ws4.cell(row=idx, column=5).alignment = ALIGN_C
+        ws4.cell(row=idx, column=6).alignment = ALIGN_C
+        if row_c[4] == "완료":
+            ws4.cell(row=idx, column=5).fill = PatternFill("solid", fgColor=GREEN_BG)
+            ws4.cell(row=idx, column=5).font = Font(name="Malgun Gothic", size=9.5, bold=True, color=GREEN_TXT)
+        else:
+            ws4.cell(row=idx, column=5).fill = FILL_YELLOW
+        ws4.row_dimensions[idx].height = 23
+
+    dv_chk = DataValidation(type="list", formula1='"완료,미완료"', allow_blank=True)
+    ws4.add_data_validation(dv_chk)
+    dv_chk.add("E5:E12")
+    for i, w in enumerate([24, 8, 36, 44, 12, 13, 20], start=1):
+        ws4.column_dimensions[get_column_letter(i)].width = w
+
+    run_qa_gate(wb, target_date)
+    out_path = f"{target_date}_{market_kr}_추세추종_v3_완전판_스크리닝.xlsx"
+    wb.save(out_path)
+    return out_path
+
+
+# ==============================================================================
+# 5. A군 개별 종목 고정 4시트 엑셀 생성 (SMA20/SMA50 기준 · 차트 포함)
+# ==============================================================================
+def build_individual_a_workbook(st: dict, target_date: str) -> str:
+    wb = openpyxl.Workbook()
+    df50 = st["df_daily"].tail(50).copy().reset_index(drop=True)
+    df50["sma20"] = st["df_daily"]["sma20"].tail(50).values
+    df50["sma50"] = st["df_daily"]["sma50"].tail(50).values
+    df50["atr14"] = st["df_daily"]["atr14"].tail(50).values
+
+    name, code, mkt = st["name"], st["code"], st["market"]
+
+    ws1 = wb.active
+    ws1.title = "1_종합_스크리닝_대시보드"
+    ws2 = wb.create_sheet("2_타점시나리오_사이징")
+    ws3 = wb.create_sheet("3_주봉_3주타이트")
+    ws4 = wb.create_sheet("4_일별시세_원장")
+
+    # --- Sheet 4: 4_일별시세_원장 ---
+    ws4.merge_cells("A1:K1")
+    ws4["A1"] = f"{name} ({code} · {mkt}) — 최근 50거래일 일별 시세 및 핵심 지표 원장 ({target_date})"
+    style_range(ws4, 1, 1, 11, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws4.row_dimensions[1].height = 28
+
+    h4 = ["일자", "시가", "고가", "저가", "종가", "거래량", "20일선(SMA20)", "50일선(SMA50)", "ATR(14)", "일변동폭(%)", "상승/하락구분"]
+    for ci, h in enumerate(h4, start=1):
+        ws4.cell(row=3, column=ci, value=h)
+    style_range(ws4, 1, 3, 11, 3, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    last_data_row = 3 + len(df50)
+    for i, rdata in df50.iterrows():
+        r = 4 + i
+        ws4.cell(row=r, column=1, value=str(rdata["date"]))
+        ws4.cell(row=r, column=2, value=float(rdata["open"])).number_format = "#,##0"
+        ws4.cell(row=r, column=3, value=float(rdata["high"])).number_format = "#,##0"
+        ws4.cell(row=r, column=4, value=float(rdata["low"])).number_format = "#,##0"
+        ws4.cell(row=r, column=5, value=float(rdata["close"])).number_format = "#,##0"
+        ws4.cell(row=r, column=6, value=float(rdata["volume"])).number_format = "#,##0"
+        if pd.notna(rdata["sma20"]):
+            ws4.cell(row=r, column=7, value=round(float(rdata["sma20"]), 1)).number_format = "#,##0"
+        if pd.notna(rdata["sma50"]):
+            ws4.cell(row=r, column=8, value=round(float(rdata["sma50"]), 1)).number_format = "#,##0"
+        if pd.notna(rdata["atr14"]):
+            ws4.cell(row=r, column=9, value=round(float(rdata["atr14"]), 1)).number_format = "#,##0"
+        ws4.cell(row=r, column=10, value=f'=IF(D{r}=0,0,(C{r}-D{r})/D{r})').number_format = "0.0%"
+        ws4.cell(row=r, column=11, value="기준" if i == 0 else f'=IF(E{r}>E{r-1},"UP",IF(E{r}<E{r-1},"DOWN","FLAT"))')
+
+        is_latest = (r == last_data_row)
+        fill_use = PatternFill("solid", fgColor=YELLOW_BG) if is_latest else (FILL_ZEBRA if r % 2 else FILL_WHITE)
+        style_range(ws4, 1, r, 11, r, font=FONT_BOLD if is_latest else FONT_DATA, fill=fill_use, border=BORDER_ALL, alignment=ALIGN_R)
+        ws4.cell(row=r, column=1).alignment = ALIGN_C
+        ws4.cell(row=r, column=11).alignment = ALIGN_C
+
+    sum_row = last_data_row + 1
+    ws4.cell(row=sum_row, column=1, value="50일 요약")
+    ws4.cell(row=sum_row, column=5, value=f"=AVERAGE(E4:E{last_data_row})").number_format = "#,##0"
+    ws4.cell(row=sum_row, column=6, value=f"=AVERAGE(F4:F{last_data_row})").number_format = "#,##0"
+    ws4.cell(row=sum_row, column=10, value="U/D 비율:")
+    ws4.cell(row=sum_row, column=11, value=f'=IFERROR(SUMIF(K4:K{last_data_row},"UP",F4:F{last_data_row})/SUMIF(K4:K{last_data_row},"DOWN",F4:F{last_data_row}),9.99)').number_format = "0.00"
+    style_range(ws4, 1, sum_row, 11, sum_row, font=FONT_BOLD, fill=FILL_SEC, border=BORDER_ALL, alignment=ALIGN_C)
+    for i, w in enumerate([12, 11, 11, 11, 11, 14, 13, 13, 11, 12, 13], start=1):
+        ws4.column_dimensions[get_column_letter(i)].width = w
+
+    # --- Sheet 1: 1_종합_스크리닝_대시보드 ---
+    ws1.merge_cells("A1:F1")
+    ws1["A1"] = f"{name} ({code} · {mkt}) — 추세추종 v3 종합 스크리닝 대시보드 ({target_date})"
+    style_range(ws1, 1, 1, 6, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws1.row_dimensions[1].height = 28
+
+    profile_rows = [
+        ("종목명 / 코드 / 시장", f"{name} ({code}) · {mkt}", "업종/섹터", st["sector"]),
+        ("당일 종가 (등락률)", f"{int(st['close']):,}원 ({st['chg_pct']*100:+.2f}%)", "고가 / 저가", f"{int(st['high']):,}원 / {int(st['low']):,}원"),
+        ("거래대금 / DCR", f"{st['tv_eok']:,.1f}억 원", "당일 DCR", f"{st['dcr']*100:.1f}%"),
+        ("52주 최고가 / 괴리율", f"{int(st['high52']):,}원 ({st['dd_from_52h']*100:.1f}%)", "20일선 / 50일선", f"{int(st['sma20']):,}원 / {int(st['sma50']):,}원"),
+        ("자동 분류 / 패턴", f"{st['group']} / {st['pattern']}", "1차 목표가(50일+7ATR)", f"{int(st['target_7atr']):,}원"),
+    ]
+    for idx, (k1, v1, k2, v2) in enumerate(profile_rows, start=3):
+        ws1[f"A{idx}"], ws1[f"B{idx}"] = k1, v1
+        ws1.merge_cells(f"B{idx}:C{idx}")
+        ws1[f"D{idx}"], ws1[f"E{idx}"] = k2, v2
+        ws1.merge_cells(f"E{idx}:F{idx}")
+        style_range(ws1, 1, idx, 6, idx, font=FONT_DATA, fill=FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws1[f"A{idx}"].font = FONT_BOLD; ws1[f"A{idx}"].fill = FILL_SEC
+        ws1[f"D{idx}"].font = FONT_BOLD; ws1[f"D{idx}"].fill = FILL_SEC
+        ws1.row_dimensions[idx].height = 22
+
+    ws1.merge_cells("A9:F9"); ws1["A9"] = "4대 핵심 선별지표 자동 채점 (50거래일 실측)"
+    style_range(ws1, 1, 9, 6, 9, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    for ci, h in enumerate(["선별지표 항목", "실측 수치", "통과 기준", "점수", "판정 상태", "세부 해석"], start=1):
+        ws1.cell(row=10, column=ci, value=h)
+    style_range(ws1, 1, 10, 6, 10, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    ind_rows = [
+        ("① ADR% (20일 탄력)", st["adr20"], "0.0%", "3.5% ~ 8.0%", '=IF(AND(B11>=0.035,B11<=0.08),1,0)', '=IF(D11=1,"적정(통과)","변동성주의")', "8% 손절 준수 가능성 검증"),
+        ("② 50일 U/D 거래량비", f"='4_일별시세_원장'!K{sum_row}", "0.00", "1.20 이상", '=IF(B12>=1.2,1,0)', '=IF(D12=1,"매집(통과)","주의")', "50거래일 상승일 vs 하락일 거래량 비율"),
+        ("③ RSNH (26주 RS 신고가)", st["rsnh"], "@", "Y (26주 신고가)", '=IF(B13="Y",1,0)', '=IF(D13=1,"RSNH(통과)","미달")', "지수 대비 상대강도 26주 신고가 여부"),
+        ("④ 50일선 ATR 이격도", st["atr_ext"], '0.00" ATR"', "5.0배↓ (7배 차단)", '=IF(B14<=5,1,0)', '=IF(B14>7,"과열(차단)",IF(B14<=5,"적정(통과)","주의(5~7ATR)"))', f"50일선({int(st['sma50']):,}원) & ATR14({int(st['atr14']):,}원) 기준"),
+    ]
+    for idx, (nm, val, nfmt, std, f_sc, f_st, desc) in enumerate(ind_rows, start=11):
+        ws1.cell(row=idx, column=1, value=nm)
+        ws1.cell(row=idx, column=2, value=val).number_format = nfmt
+        ws1.cell(row=idx, column=3, value=std)
+        ws1.cell(row=idx, column=4, value=f_sc).number_format = '0"점"'
+        ws1.cell(row=idx, column=5, value=f_st)
+        ws1.cell(row=idx, column=6, value=desc)
+        style_range(ws1, 1, idx, 6, idx, font=FONT_DATA, fill=FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws1.cell(row=idx, column=1).alignment = ALIGN_L
+        ws1.cell(row=idx, column=6).alignment = ALIGN_L
+        ws1.row_dimensions[idx].height = 22
+
+    ws1["A15"] = "★ 4대 지표 합산 / 최종 등급"
+    ws1["B15"] = '=SUM(D11:D14)&" / 4점"'
+    ws1["C15"] = "3점↑ S / 2점 A"
+    ws1["D15"] = '=IF(B14>7,"추격금지",IF(SUM(D11:D14)>=3,"S등급",IF(SUM(D11:D14)=2,"A등급","보류")))'
+    ws1.merge_cells("E15:F15")
+    ws1["E15"] = "시트 2 조건부 타점 및 0.5R/1.0R 사이징 확인"
+    style_range(ws1, 1, 15, 6, 15, font=FONT_BOLD, fill=PatternFill("solid", fgColor=GREEN_BG), border=BORDER_ALL, alignment=ALIGN_C)
+
+    lc = LineChart()
+    lc.title = f"{name} 50거래일 종가 vs 20일선(SMA20)"
+    lc.y_axis.title = "주가(원)"
+    lc.add_data(Reference(ws4, min_col=5, min_row=3, max_row=last_data_row), titles_from_data=True)
+    lc.add_data(Reference(ws4, min_col=7, min_row=3, max_row=last_data_row), titles_from_data=True)
+    lc.set_categories(Reference(ws4, min_col=1, min_row=4, max_row=last_data_row))
+    lc.width, lc.height = 14, 8
+    ws1.add_chart(lc, "A17")
+
+    vc = BarChart()
+    vc.title = f"{name} 50거래일 일별 거래량"
+    vc.legend = None
+    vc.add_data(Reference(ws4, min_col=6, min_row=3, max_row=last_data_row), titles_from_data=True)
+    vc.set_categories(Reference(ws4, min_col=1, min_row=4, max_row=last_data_row))
+    vc.width, vc.height = 14, 8
+    ws1.add_chart(vc, "E17")
+    for i, w in enumerate([24, 15, 16, 12, 16, 36], start=1):
+        ws1.column_dimensions[get_column_letter(i)].width = w
+
+    # --- Sheet 2: 2_타점시나리오_사이징 ---
+    ws2.merge_cells("A1:K1")
+    ws2["A1"] = f"{name} ({code}) 조건부 진입 타점 · 1% / 0.5R 리스크 사이징 ({target_date})"
+    style_range(ws2, 1, 1, 11, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws2.row_dimensions[1].height = 28
+
+    ws2["A3"], ws2["B3"] = "총 계좌 평가액(원)", ACCOUNT_EQUITY; ws2["B3"].number_format = "#,##0"
+    ws2["A4"], ws2["B4"] = "허용 리스크(%)", DEFAULT_RISK_PCT; ws2["B4"].number_format = "0.00%"
+    ws2["A5"], ws2["B5"] = "1회 허용 손실금(원)", "=B3*B4"; ws2["B5"].number_format = "#,##0"
+    ws2["A6"], ws2["B6"] = "단일 종목 비중 상한", MAX_POS_WEIGHT; ws2["B6"].number_format = "0.0%"
+    style_range(ws2, 1, 3, 2, 6, font=FONT_BOLD, fill=FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_R)
+    ws2["B3"].fill = FILL_YELLOW; ws2["B4"].fill = FILL_YELLOW
+
+    h2 = ["시나리오", "진입가(원)", "손절가(원)", "손절폭(%)", "8% 판정", "권장수량(주)", "투입금액(원)", "계좌비중(%)", "+1R 목표가", "+2R 목표가", "전술 메모"]
+    for ci, h in enumerate(h2, start=1):
+        ws2.cell(row=8, column=ci, value=h)
+    style_range(ws2, 1, 8, 11, 8, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    pullback_ent = krx_round(st["close"] * 0.95)
+    scenarios = [
+        ("① 당일 종가 추격 + 저가 손절", st["close"], st["low"], "당일 저가 손절 8% 초과 시 추격 금지"),
+        ("② 당일 고점 돌파 (수축 후)", st["entry_p"], st["stop_p"], f"고점({int(st['high']):,}) 돌파 진입 · -7.5% 손절"),
+        ("③ -5% 눌림 재시험 (S/R Flip)", pullback_ent, krx_round(pullback_ent * 0.925), "20일선/피봇 눌림 지지 확인 시 진입"),
+        ("④ 종가 가상매매 기준 (-7.5%)", st["close"], krx_round(st["close"] * 0.925), f"매매일지 자동편입 기준 · 1차목표 {int(st['target_7atr']):,}"),
+    ]
+    for idx, (sc_nm, ep, sp, m_txt) in enumerate(scenarios, start=9):
+        ws2.cell(row=idx, column=1, value=sc_nm)
+        ws2.cell(row=idx, column=2, value=ep).number_format = "#,##0"
+        ws2.cell(row=idx, column=3, value=sp).number_format = "#,##0"
+        ws2.cell(row=idx, column=4, value=f"=(B{idx}-C{idx})/B{idx}").number_format = "0.0%"
+        ws2.cell(row=idx, column=5, value=f'=IF(D{idx}>0.08,"추격금지(8%초과)","진입가능")')
+        ws2.cell(row=idx, column=6, value=f'=IF(E{idx}="진입가능",MIN(INT($B$5/(B{idx}-C{idx})),INT(($B$3*$B$6)/B{idx})),0)').number_format = "#,##0"
+        ws2.cell(row=idx, column=7, value=f"=B{idx}*F{idx}").number_format = "#,##0"
+        ws2.cell(row=idx, column=8, value=f"=G{idx}/$B$3").number_format = "0.0%"
+        ws2.cell(row=idx, column=9, value=f"=B{idx}+(B{idx}-C{idx})").number_format = "#,##0"
+        ws2.cell(row=idx, column=10, value=f"=B{idx}+2*(B{idx}-C{idx})").number_format = "#,##0"
+        ws2.cell(row=idx, column=11, value=m_txt)
+        style_range(ws2, 1, idx, 11, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_R)
+        ws2.cell(row=idx, column=1).alignment = ALIGN_L
+        ws2.cell(row=idx, column=5).alignment = ALIGN_C
+        ws2.cell(row=idx, column=11).alignment = ALIGN_L
+    for i, w in enumerate([26, 12, 12, 10, 15, 12, 14, 11, 12, 12, 34], start=1):
+        ws2.column_dimensions[get_column_letter(i)].width = w
+
+    # --- Sheet 3: 3_주봉_3주타이트 ---
+    ws3.merge_cells("A1:I1")
+    ws3["A1"] = f"{name} ({code}) 주봉 구조 · 20일/50일선 추세 · 3주 타이트 분석 ({target_date})"
+    style_range(ws3, 1, 1, 9, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws3.row_dimensions[1].height = 28
+
+    h3 = ["주차(종료일)", "시가", "고가", "저가", "종가", "거래량", "주봉 WCR", "4주선(참고)", "주간 등락률"]
+    for ci, h in enumerate(h3, start=1):
+        ws3.cell(row=3, column=ci, value=h)
+    style_range(ws3, 1, 3, 9, 3, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    w_df = build_weekly_df(st["df_daily"]).tail(8).reset_index(drop=True)
+    for i, wr in w_df.iterrows():
+        r = 4 + i
+        ws3.cell(row=r, column=1, value=str(wr["end_date"]))
+        ws3.cell(row=r, column=2, value=float(wr["open"])).number_format = "#,##0"
+        ws3.cell(row=r, column=3, value=float(wr["high"])).number_format = "#,##0"
+        ws3.cell(row=r, column=4, value=float(wr["low"])).number_format = "#,##0"
+        ws3.cell(row=r, column=5, value=float(wr["close"])).number_format = "#,##0"
+        ws3.cell(row=r, column=6, value=float(wr["volume"])).number_format = "#,##0"
+        ws3.cell(row=r, column=7, value=f"=IF(C{r}=D{r},1,(E{r}-D{r})/(C{r}-D{r}))").number_format = "0.0%"
+        if pd.notna(wr["sma4"]):
+            ws3.cell(row=r, column=8, value=round(float(wr["sma4"]), 1)).number_format = "#,##0"
+        ws3.cell(row=r, column=9, value=0.0 if i == 0 else f"=(E{r}-E{r-1})/E{r-1}").number_format = "+0.0%;-0.0%;0.0%"
+        style_range(ws3, 1, r, 9, r, font=FONT_DATA, fill=FILL_ZEBRA if r % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_R)
+        ws3.cell(row=r, column=1).alignment = ALIGN_C
+
+    w_last_row = 3 + len(w_df)
+    w_lc = LineChart()
+    w_lc.title = f"{name} 최근 주봉 종가 vs 4주선"
+    w_lc.add_data(Reference(ws3, min_col=5, min_row=3, max_row=w_last_row), titles_from_data=True)
+    w_lc.add_data(Reference(ws3, min_col=8, min_row=3, max_row=w_last_row), titles_from_data=True)
+    w_lc.set_categories(Reference(ws3, min_col=1, min_row=4, max_row=w_last_row))
+    w_lc.width, w_lc.height = 13, 8
+    ws3.add_chart(w_lc, "A14")
+
+    w_vc = BarChart()
+    w_vc.title = f"{name} 주봉 거래량"
+    w_vc.legend = None
+    w_vc.add_data(Reference(ws3, min_col=6, min_row=3, max_row=w_last_row), titles_from_data=True)
+    w_vc.set_categories(Reference(ws3, min_col=1, min_row=4, max_row=w_last_row))
+    w_vc.width, w_vc.height = 13, 8
+    ws3.add_chart(w_vc, "F14")
+    for i, w in enumerate([14, 11, 11, 11, 11, 14, 11, 12, 12], start=1):
+        ws3.column_dimensions[get_column_letter(i)].width = w
+
+    run_qa_gate(wb, target_date)
+    safe_name = re.sub(r'[\\/:*?"<>|]', "_", name)
+    out_path = f"{target_date}_{safe_name}_스크리닝분석.xlsx"
+    wb.save(out_path)
+    return out_path
+
+
+# ==============================================================================
+# 6. Pre-Flight QA 게이트 (금지어 · 차트 날짜 검증)
+# ==============================================================================
+def run_qa_gate(wb: openpyxl.Workbook, target_date: str):
+    forbidden_terms = ["닉슈미트", "닉 슈미트"]
+    for sheet in wb.worksheets:
+        for row in sheet.iter_rows(values_only=True):
+            for val in row:
+                if isinstance(val, str):
+                    for ft in forbidden_terms:
+                        assert ft not in val, f"[QA FAIL] 금지어 '{ft}' 발견 ({sheet.title}): {val}"
+    if "3_피드백_대시보드" in wb.sheetnames:
+        ws3 = wb["3_피드백_대시보드"]
+        for ch in ws3._charts:
+            title_txt = ch.title.tx.rich.p[0].r[0].t
+            assert target_date in title_txt, f"[QA FAIL] 차트 제목에 당일 날짜({target_date}) 누락: {title_txt}"
+
+
+# ==============================================================================
+# 7. 메인 실행 함수
+# ==============================================================================
+def main():
+    print("=== 추세추종 v3 일일 자동 스크리닝 시작 ===")
+    target_date, kospi_df, kosdaq_df = check_market_open_and_get_date()
+    print(f"[기준 개장일 확정] {target_date}")
+
+    print("[1/4] 코스피 상승률 TOP 20 수집 및 필터링 중...")
+    kospi_top20, kospi_excl = collect_market_top20("KOSPI", kospi_df, target_date)
+    print(f" -> 코스피 확정 {len(kospi_top20)}종목 (제외 {len(kospi_excl)}종목)")
+
+    print("[2/4] 코스닥 상승률 TOP 20 수집 및 필터링 중...")
+    kosdaq_top20, kosdaq_excl = collect_market_top20("KOSDAQ", kosdaq_df, target_date)
+    print(f" -> 코스닥 확정 {len(kosdaq_top20)}종목 (제외 {len(kosdaq_excl)}종목)")
+
+    drive_service = get_drive_service()
+    root_folder_id = os.environ.get("GOOGLE_DRIVE_FOLDER_ID", "").strip()
+    if not root_folder_id:
+        raise ValueError("환경변수 GOOGLE_DRIVE_FOLDER_ID 가 설정되지 않았습니다.")
+
+    prev_entries = load_latest_journal_from_drive(drive_service, root_folder_id, target_date)
+    all_a_stocks = [s for s in (kospi_top20 + kosdaq_top20) if s["group"] == "A군(타점대기)"]
+    updated_entries = update_journal_entries(prev_entries, all_a_stocks, target_date)
+
+    print("[3/4] 엑셀 파일 생성 및 QA 검증 중...")
+    generated_files = [
+        build_main_workbook("코스피", target_date, kospi_top20, kospi_excl, updated_entries, kospi_df, kosdaq_df),
+        build_main_workbook("코스닥", target_date, kosdaq_top20, kosdaq_excl, updated_entries, kospi_df, kosdaq_df),
+    ]
+    for st in all_a_stocks:
+        generated_files.append(build_individual_a_workbook(st, target_date))
+
+    print(f"[4/4] Google Drive ({target_date} 폴더) 업로드 중...")
+    date_folder_id = get_or_create_date_folder(drive_service, root_folder_id, target_date)
+    for fp in generated_files:
+        link = upload_or_update_xlsx(drive_service, date_folder_id, fp)
+        print(f" -> 업로드 완료: {fp} | {link}")
+
+    print(f"=== 완료! 총 {len(generated_files)}개 파일 생성 및 업로드 성공 (A군 {len(all_a_stocks)}종목) ===")
+
+
+if __name__ == "__main__":
+    main()
