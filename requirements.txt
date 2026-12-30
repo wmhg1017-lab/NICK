@@ -1,6 +1,6 @@
-pykrx
 pandas
 openpyxl
 requests
+beautifulsoup4
 google-api-python-client
 google-auth
