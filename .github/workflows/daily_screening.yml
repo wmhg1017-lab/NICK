@@ -21,7 +21,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-- name: Run trend-following screening
+      - name: Run trend-following screening
         env:
           GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
           GAS_WEBAPP_URL: ${{ secrets.GAS_WEBAPP_URL }}
