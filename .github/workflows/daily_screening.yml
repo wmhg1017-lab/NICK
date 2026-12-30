@@ -1,0 +1,28 @@
+name: Daily Trend-Following Screening
+
+on:
+  schedule:
+    # 매주 월~금(1-5) UTC 06:40 = 한국시간(KST) 오후 3시 40분
+    - cron: '40 6 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  run-screening:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run trend-following screening
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
+        run: python screening.py
