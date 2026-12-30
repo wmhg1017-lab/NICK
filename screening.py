@@ -36,6 +36,11 @@ HEADERS = {
     "Referer": "https://finance.naver.com/",
 }
 
+DAUM_HEADERS = {
+    "User-Agent": HEADERS["User-Agent"],
+    "Referer": "https://finance.daum.net/",
+}
+
 EXCLUDED_KEYWORDS = [
     "스팩", "SPAC", "ETF", "ETN", "KODEX", "TIGER", "KBSTAR", "RISE",
     "ACE", "SOL", "HANARO", "KOSEF", "PLUS", "ARIRANG", "TIMEFOLIO",
@@ -78,6 +83,10 @@ FILL_WHITE = PatternFill("solid", fgColor=WHITE)
 ALIGN_C = Alignment(horizontal="center", vertical="center", wrap_text=True)
 ALIGN_L = Alignment(horizontal="left", vertical="center", wrap_text=True)
 ALIGN_R = Alignment(horizontal="right", vertical="center", wrap_text=True)
+
+# 업종 마스터 캐시 (시작 시 1회 로드)
+NAVER_UPJONG_MAP: dict[str, str] = {}
+KIND_SECTOR_MAP: dict[str, str] = {}
 
 
 def style_range(ws, min_col, min_row, max_col, max_row, font=None, fill=None, border=None, alignment=None):
@@ -216,8 +225,99 @@ def inject_cached_values(xlsx_path: str, cache_map: dict):
 
 
 # ==============================================================================
-# 1. 네이버 증권 데이터 수집 (정규장 개장 확인 · 지수 · 상승률 상위 · 업종 · 260일 일봉)
+# 1. 업종 마스터 로드 & 네이버/다음/KIND 4중 업종 조회
 # ==============================================================================
+def load_industry_maps():
+    """실행 시작 시 네이버 업종코드표 및 KRX KIND 상장법인 업종표를 1회 선로드"""
+    # 1) 네이버 PC 업종 전체 목록 (no -> 업종명)
+    try:
+        r = requests.get("https://finance.naver.com/sise/sise_group.naver?type=upjong", headers=HEADERS, timeout=12)
+        if r.status_code == 200:
+            r.encoding = "euc-kr"
+            pairs = re.findall(
+                r'sise_group_detail\.(?:naver|nhn)\?[^"\']*no=(\d+)[^"\']*["\'][^>]*>\s*([^<]+?)\s*</a>',
+                r.text,
+                re.IGNORECASE,
+            )
+            for no, nm in pairs:
+                nm_clean = nm.strip()
+                if nm_clean and nm_clean not in ("업종", "전체"):
+                    NAVER_UPJONG_MAP[no] = nm_clean
+    except Exception:
+        pass
+
+    # 2) 네이버 모바일 업종 API 보완
+    try:
+        r2 = requests.get("https://m.stock.naver.com/api/stocks/industry?page=1&pageSize=120", headers=HEADERS, timeout=12)
+        if r2.status_code == 200:
+            d2 = r2.json()
+            for g in (d2.get("groups") or d2.get("industries") or []):
+                no = str(g.get("no") or g.get("code") or g.get("industryCode") or "").strip()
+                nm = str(g.get("name") or g.get("industryName") or "").strip()
+                if no and nm:
+                    NAVER_UPJONG_MAP[no] = nm
+    except Exception:
+        pass
+
+    # 3) KRX KIND 상장법인 목록 (최후 폴백용)
+    try:
+        r3 = requests.get(
+            "https://kind.krx.co.kr/corpgeneral/corpList.do?method=download&searchType=13",
+            headers=HEADERS,
+            timeout=12,
+        )
+        if r3.status_code == 200 and "<table" in r3.text.lower():
+            soup = BeautifulSoup(r3.text, "html.parser")
+            for tr in soup.select("tr")[1:]:
+                tds = [td.get_text(strip=True) for td in tr.select("td")]
+                if len(tds) >= 4:
+                    code_k = tds[2].zfill(6) if tds[2].isdigit() else tds[2]
+                    sec_k = tds[3]
+                    if code_k and sec_k:
+                        KIND_SECTOR_MAP[code_k] = sec_k
+    except Exception:
+        pass
+
+    print(f"[업종 마스터 로드] 네이버 업종 {len(NAVER_UPJONG_MAP)}개 / KIND {len(KIND_SECTOR_MAP)}종목")
+
+
+def extract_upjong_from_naver_html(html: str) -> str:
+    """네이버 PC 종목 페이지 HTML에서 상단 메뉴를 건너뛰고 실제 동일업종 링크만 추출"""
+    m = re.search(
+        r'href=["\'][^"\']*sise_group_detail\.(?:naver|nhn)\?[^"\']*type=upjong[^"\']*["\'][^>]*>\s*([^<]+?)\s*</a>',
+        html,
+        re.IGNORECASE,
+    )
+    if m:
+        txt = m.group(1).strip()
+        if txt and txt not in ("업종", "전체"):
+            return txt
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+        for a in soup.select('a[href*="sise_group_detail"][href*="type=upjong"]'):
+            txt = a.get_text(strip=True)
+            if txt and txt not in ("업종", "전체"):
+                return txt
+    except Exception:
+        pass
+    return ""
+
+
+def fetch_daum_sector(code: str) -> str:
+    """다음 금융 API에서 WICS/표준 업종명 조회"""
+    try:
+        r = requests.get(f"https://finance.daum.net/api/quotes/A{code}", headers=DAUM_HEADERS, timeout=8)
+        if r.status_code == 200:
+            d = r.json()
+            for k in ("wicsSectorName", "sectorName"):
+                v = d.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    except Exception:
+        pass
+    return ""
+
+
 def fetch_daily_ohlcv(symbol: str, count: int = 260) -> pd.DataFrame:
     url = (
         f"https://fchart.stock.naver.com/sise.nhn"
@@ -300,7 +400,7 @@ def _find_first_str_key(obj, keys: tuple[str, ...]) -> str:
 
 
 def fetch_stock_basic_info(code: str) -> dict:
-    """네이버 모바일 API + PC 종목 페이지에서 시장조치·거래대금·실제 업종명 교차 조회"""
+    """네이버 모바일 API + 업종코드표 + PC sise_group_detail + 다음금융 + KIND 4중 업종 교차 조회"""
     info = {
         "excluded": False,
         "exclude_reason": "",
@@ -309,6 +409,8 @@ def fetch_stock_basic_info(code: str) -> dict:
         "high52": 0.0,
         "short_overheat_notice": False,
     }
+    found_industry_code = ""
+
     try:
         r = requests.get(f"https://m.stock.naver.com/api/stock/{code}/basic", headers=HEADERS, timeout=10)
         if r.status_code == 200:
@@ -347,9 +449,10 @@ def fetch_stock_basic_info(code: str) -> dict:
                 tv_num = parse_number(tv_raw)
                 info["trading_value_eok"] = (tv_num / 1e8) if tv_num > 10_000_000 else (tv_num / 100.0)
 
-            sec_try = _find_first_str_key(data, ("industryName", "sectorName", "wicsSectorName"))
+            sec_try = _find_first_str_key(data, ("industryName", "sectorName", "wicsSectorName", "industryGroupName"))
             if sec_try:
                 info["sector"] = sec_try
+            found_industry_code = _find_first_str_key(data, ("industryCode", "sectorCode"))
     except Exception:
         pass
 
@@ -372,9 +475,11 @@ def fetch_stock_basic_info(code: str) -> dict:
                 info["short_overheat_notice"] = True
 
             if not info["sector"]:
-                sec_try = _find_first_str_key(d2, ("industryName", "sectorName", "wicsSectorName"))
+                sec_try = _find_first_str_key(d2, ("industryName", "sectorName", "wicsSectorName", "industryGroupName"))
                 if sec_try:
                     info["sector"] = sec_try
+            if not found_industry_code:
+                found_industry_code = _find_first_str_key(d2, ("industryCode", "sectorCode"))
 
             for item in d2.get("totalInfos", []):
                 code_k = str(item.get("code", ""))
@@ -390,20 +495,31 @@ def fetch_stock_basic_info(code: str) -> dict:
     except Exception:
         pass
 
-    # 업종명이 여전히 비어 있으면 PC 네이버 금융 종목 페이지에서 실제 업종명(upjong) 조회
+    # 1차: industryCode -> 네이버 업종 마스터 매핑
+    if not info["sector"] and found_industry_code and found_industry_code in NAVER_UPJONG_MAP:
+        info["sector"] = NAVER_UPJONG_MAP[found_industry_code]
+
+    # 2차: 네이버 PC 종목 페이지의 실제 동일업종 링크(sise_group_detail + type=upjong) 추출
     if not info["sector"]:
         try:
             r3 = requests.get(f"https://finance.naver.com/item/main.naver?code={code}", headers=HEADERS, timeout=10)
             if r3.status_code == 200:
                 r3.encoding = "euc-kr"
-                soup = BeautifulSoup(r3.text, "html.parser")
-                a_upjong = soup.select_one('a[href*="type=upjong"]')
-                if a_upjong:
-                    upjong_txt = a_upjong.get_text(strip=True)
-                    if upjong_txt:
-                        info["sector"] = upjong_txt
+                sec_html = extract_upjong_from_naver_html(r3.text)
+                if sec_html:
+                    info["sector"] = sec_html
         except Exception:
             pass
+
+    # 3차: 다음 금융 API (wicsSectorName / sectorName)
+    if not info["sector"]:
+        sec_daum = fetch_daum_sector(code)
+        if sec_daum:
+            info["sector"] = sec_daum
+
+    # 4차: KRX KIND 상장법인 업종표 폴백
+    if not info["sector"] and code in KIND_SECTOR_MAP:
+        info["sector"] = KIND_SECTOR_MAP[code]
 
     if not info["sector"]:
         info["sector"] = "기타"
@@ -686,6 +802,9 @@ def collect_market_top20(market: str, index_df: pd.DataFrame, target_date: str) 
         confirmed.append(analyzed)
         time.sleep(0.15)
 
+    mapped_cnt = sum(1 for x in confirmed if x["sector"] != "기타")
+    sample_secs = ", ".join([f"{x['name']}:{x['sector']}" for x in confirmed[:4]])
+    print(f" -> [{market}] 업종 매핑 완료: {mapped_cnt}/{len(confirmed)}종목 ({sample_secs})")
     return confirmed, excluded_log
 
 
@@ -1440,7 +1559,7 @@ def build_main_workbook(
         ws3.column_dimensions[get_column_letter(i)].width = w
     ws3.freeze_panes = "A3"
 
-    # --- Sheet 4: 4_실전_체크리스트 (상단 완료율 집계표 + 27개 전체 항목) ---
+    # --- Sheet 4: 4_실전_체크리스트 ---
     ws4 = wb.create_sheet("4_실전_체크리스트")
     ws4.merge_cells("A1:G1")
     ws4["A1"] = f"추세추종 v3 — 5대 실전 체크리스트 & 규율 점검표 (4_실전_체크리스트 · {target_date} · {market_kr})"
@@ -1580,7 +1699,7 @@ def build_individual_a_workbook(st: dict, target_date: str) -> str:
     ws3 = wb.create_sheet("3_주봉_3주타이트")
     ws4 = wb.create_sheet("4_일별시세_원장")
 
-    # --- Sheet 4: 4_일별시세_원장 (16열 · 공란 0개 · 최신일 강조 · 마지막 행 U/D 비율) ---
+    # --- Sheet 4: 4_일별시세_원장 ---
     ws4.merge_cells("A1:P1")
     ws4["A1"] = f"{name} ({code} · {mkt}) — 최근 50거래일 일별 시세 및 핵심 지표 원장 ({df50.iloc[0]['date']} ~ {target_date})"
     style_range(ws4, 1, 1, 16, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
@@ -1706,7 +1825,7 @@ def build_individual_a_workbook(st: dict, target_date: str) -> str:
         ws4.column_dimensions[get_column_letter(i)].width = w
     ws4.freeze_panes = "B4"
 
-    # --- Sheet 1: 1_종합_스크리닝_대시보드 (기존 3섹션 풀 양식 복원) ---
+    # --- Sheet 1: 1_종합_스크리닝_대시보드 ---
     ws1.merge_cells("A1:F1")
     ws1["A1"] = f"{name} ({code} · {mkt}) — 추세추종 v3 종합 스크리닝 대시보드 ({target_date} 마감)"
     style_range(ws1, 1, 1, 6, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
@@ -1838,7 +1957,7 @@ def build_individual_a_workbook(st: dict, target_date: str) -> str:
     for i, w in enumerate([25, 16, 15, 14, 18, 46], start=1):
         ws1.column_dimensions[get_column_letter(i)].width = w
 
-    # --- Sheet 2: 2_타점시나리오_사이징 (기존 4섹션 + 13열 풀 양식 복원) ---
+    # --- Sheet 2: 2_타점시나리오_사이징 ---
     ws2.merge_cells("A1:M1")
     ws2["A1"] = f"{name} ({code}) 조건부 진입 타점 · 1% / 0.5R 사이징 · 피라미딩 & 30초 최종 관문 ({target_date})"
     style_range(ws2, 1, 1, 13, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
@@ -2013,7 +2132,7 @@ def build_individual_a_workbook(st: dict, target_date: str) -> str:
     for i, w in enumerate([28, 12, 12, 11, 15, 13, 13, 10, 12, 12, 12, 12, 36], start=1):
         ws2.column_dimensions[get_column_letter(i)].width = w
 
-    # --- Sheet 3: 3_주봉_3주타이트 (기존 12열 주봉표 + 하단 5행 핵심 진단 표 복원) ---
+    # --- Sheet 3: 3_주봉_3주타이트 ---
     ws3.merge_cells("A1:L1")
     ws3["A1"] = f"{name} ({code}) 주봉 구조 · 20일/50일선 추세 · 3주 타이트 분석 ({target_date} 기준)"
     style_range(ws3, 1, 1, 12, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
@@ -2198,6 +2317,8 @@ def main():
     print("=== 추세추종 v3 일일 자동 스크리닝 시작 ===")
     target_date, kospi_df, kosdaq_df = check_market_open_and_get_date()
     print(f"[기준 개장일 확정] {target_date}")
+
+    load_industry_maps()
 
     print("[1/4] 코스피 상승률 TOP 20 수집 및 필터링 중...")
     kospi_top20, kospi_excl = collect_market_top20("KOSPI", kospi_df, target_date)
