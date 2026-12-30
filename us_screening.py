@@ -1,71 +1,259 @@
 import base64
 import io
 import json
-import math
 import os
 import re
-import subprocess
+import shutil
+import sys
+import time
 import zipfile
-from datetime import datetime
-from xml.etree import ElementTree as ET
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-import numpy as np
 import openpyxl
 import pandas as pd
 import requests
 import yfinance as yf
 from bs4 import BeautifulSoup
-from openpyxl.cell.cell import MergedCell
 from openpyxl.chart import BarChart, LineChart, Reference
+from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
 
+# ==============================================================================
+# 0. 기본 설정 및 상수 (미국장 USD 기준)
+# ==============================================================================
 ET_TZ = ZoneInfo("America/New_York")
-MIN_CHANGE_PCT = 3.0
-MIN_PRICE_USD = 10.0
-MIN_DOLLAR_VOL_M = 20.0  # $20M
-MAX_WEIGHT_PCT = 0.25
+ACCOUNT_EQUITY = float(os.environ.get("ACCOUNT_USD", "10000"))  # 기본 계좌 $10,000
+MAX_POS_WEIGHT = 0.25                                           # 단일 종목 최대 비중 25%
+DEFAULT_RISK_PCT = float(os.environ.get("RISK_PCT", "0.005"))   # 기본 Step 2 (0.5R = $50)
 
-OUTPUT_DIR = "output_us"
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+MIN_CHANGE_PCT = 3.0     # Finviz S&P 500 Map 기준 +3% 이상
+MIN_PRICE_USD = 10.0     # 1차 컷: 주가 $10 미만 탈락
+MIN_TV_USD_M = 20.0      # 1차 컷: 거래대금 $20M 미만 탈락
+MIN_C_TV_USD_M = 50.0    # C군 대량 거래 반등 기준: $50M 이상
 
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    )
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://finviz.com/",
 }
 
-# 스타일 정의
-FILL_HEADER = PatternFill("solid", fgColor="1F4E78")
-FILL_SUBHDR = PatternFill("solid", fgColor="D9E1F2")
-FILL_PASS = PatternFill("solid", fgColor="E2EFDA")
-FILL_WARN = PatternFill("solid", fgColor="FFF2CC")
-FILL_FAIL = PatternFill("solid", fgColor="FCE4D6")
-FONT_HEADER = Font(name="Malgun Gothic", size=10, bold=True, color="FFFFFF")
-FONT_BOLD = Font(name="Malgun Gothic", size=10, bold=True)
-FONT_REG = Font(name="Malgun Gothic", size=10)
-THIN_SIDE = Side(style="thin", color="D9D9D9")
+# 스타일 팔레트 (한국장 screening.py 100% 동일)
+NAVY_DARK = "1B365D"
+NAVY_MED = "2C4D75"
+SLATE_SUB = "E8EEF5"
+ZEBRA_FILL = "F7F9FC"
+INPUT_YELLOW = "FFF9DB"
+WHITE = "FFFFFF"
+BORDER_GRAY = "D0D7DE"
+
+GREEN_BG, GREEN_TXT = "E6F4EA", "137333"
+YELLOW_BG, YELLOW_TXT = "FEF7E0", "B06000"
+RED_BG, RED_TXT = "FCE8E6", "C5221F"
+BLUE_BG, BLUE_TXT = "E8F0FE", "1967D2"
+GRAY_BG, GRAY_TXT = "F1F3F4", "5F6368"
+
+THIN_SIDE = Side(style="thin", color=BORDER_GRAY)
 BORDER_ALL = Border(left=THIN_SIDE, right=THIN_SIDE, top=THIN_SIDE, bottom=THIN_SIDE)
 
+FONT_TITLE = Font(name="Malgun Gothic", size=14, bold=True, color=WHITE)
+FONT_SUB = Font(name="Malgun Gothic", size=9.5, italic=True, color="333333")
+FONT_SEC = Font(name="Malgun Gothic", size=11, bold=True, color=NAVY_DARK)
+FONT_HDR = Font(name="Malgun Gothic", size=9.5, bold=True, color=WHITE)
+FONT_DATA = Font(name="Malgun Gothic", size=9.5, color="222222")
+FONT_BOLD = Font(name="Malgun Gothic", size=9.5, bold=True, color="222222")
 
-# ---------------------------------------------------------
-# 1. 시간대 체크 & S&P 500 +3% 상승 종목 수집 (Finviz + 폴백)
-# ---------------------------------------------------------
+FILL_TITLE = PatternFill("solid", fgColor=NAVY_DARK)
+FILL_HDR = PatternFill("solid", fgColor=NAVY_MED)
+FILL_SEC = PatternFill("solid", fgColor=SLATE_SUB)
+FILL_ZEBRA = PatternFill("solid", fgColor=ZEBRA_FILL)
+FILL_YELLOW = PatternFill("solid", fgColor=INPUT_YELLOW)
+FILL_WHITE = PatternFill("solid", fgColor=WHITE)
+
+ALIGN_C = Alignment(horizontal="center", vertical="center", wrap_text=True)
+ALIGN_L = Alignment(horizontal="left", vertical="center", wrap_text=True)
+ALIGN_R = Alignment(horizontal="right", vertical="center", wrap_text=True)
+
+FMT_USD = "$#,##0.00"
+FMT_USD_INT = "$#,##0"
+FMT_USD_PNL = "+$#,##0.00;-$#,##0.00;$0.00"
+
+
+def style_range(ws, min_col, min_row, max_col, max_row, font=None, fill=None, border=None, alignment=None):
+    for r in range(min_row, max_row + 1):
+        for c in range(min_col, max_col + 1):
+            cell = ws.cell(row=r, column=c)
+            if font:
+                cell.font = font
+            if fill:
+                cell.fill = fill
+            if border:
+                cell.border = border
+            if alignment:
+                cell.alignment = alignment
+
+
+def us_round(price: float) -> float:
+    if not price or price <= 0:
+        return 0.0
+    return round(float(price), 2)
+
+
+def us_up_buffer(price: float) -> float:
+    if not price or price <= 0:
+        return 0.0
+    return round(max(float(price) * 1.001, float(price) + 0.01), 2)
+
+
+def us_sl_formula(r: int) -> str:
+    return f'=IF(H{r}="","",ROUND(H{r}*0.925,2))'
+
+
+def parse_number(val) -> float:
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = re.sub(r"[^0-9.\-]", "", str(val))
+    try:
+        return float(s) if s else 0.0
+    except ValueError:
+        return 0.0
+
+
+def set_cached(cache_map: dict, sheet_name: str, coord: str, val):
+    if val is None:
+        return
+    cache_map.setdefault(sheet_name, {})[coord] = val
+
+
+def inject_cached_values(xlsx_path: str, cache_map: dict):
+    """openpyxl 저장 후 수식 셀에 XML <v> 캐시값을 100% 주입해 미리보기·재로딩 시 값 누락 방지"""
+    if not cache_map:
+        return
+
+    tmp_path = xlsx_path + ".tmp"
+    NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    NS_REL_OFFICE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ET.register_namespace("", NS_MAIN)
+    ET.register_namespace("r", NS_REL_OFFICE)
+
+    with zipfile.ZipFile(xlsx_path, "r") as zin:
+        wb_xml = ET.fromstring(zin.read("xl/workbook.xml"))
+        rels_xml = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
+
+        rid_to_target = {}
+        for rel in rels_xml:
+            rid = rel.attrib.get("Id")
+            target = rel.attrib.get("Target", "").lstrip("/")
+            if not target.startswith("xl/"):
+                target = "xl/" + target
+            rid_to_target[rid] = target
+
+        path_to_sheet_name = {}
+        for sh in wb_xml.findall(f".//{{{NS_MAIN}}}sheet"):
+            name = sh.attrib.get("name")
+            rid = sh.attrib.get(f"{{{NS_REL_OFFICE}}}id")
+            if name in cache_map and rid in rid_to_target:
+                path_to_sheet_name[rid_to_target[rid]] = name
+
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                raw = zin.read(item.filename)
+                if item.filename in path_to_sheet_name:
+                    sheet_name = path_to_sheet_name[item.filename]
+                    cell_vals = cache_map[sheet_name]
+                    root = ET.fromstring(raw)
+                    for c_elem in root.findall(f".//{{{NS_MAIN}}}c"):
+                        ref = c_elem.attrib.get("r")
+                        if ref not in cell_vals:
+                            continue
+                        val = cell_vals[ref]
+                        v_elem = c_elem.find(f"{{{NS_MAIN}}}v")
+                        if v_elem is None:
+                            v_elem = ET.SubElement(c_elem, f"{{{NS_MAIN}}}v")
+                        if isinstance(val, bool):
+                            c_elem.attrib["t"] = "b"
+                            v_elem.text = "1" if val else "0"
+                        elif isinstance(val, (int, float)):
+                            c_elem.attrib.pop("t", None)
+                            if isinstance(val, float) and val.is_integer():
+                                v_elem.text = str(int(val))
+                            else:
+                                v_elem.text = repr(round(float(val), 8)) if isinstance(val, float) else str(val)
+                        else:
+                            c_elem.attrib["t"] = "str"
+                            v_elem.text = str(val)
+                    raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                zout.writestr(item, raw)
+
+    shutil.move(tmp_path, xlsx_path)
+
+
+# ==============================================================================
+# 1. 미국장 개장/시간대 체크 · Finviz S&P 500 +3%↑ 수집 (yfinance 폴백)
+# ==============================================================================
 def should_run_now() -> bool:
-    if os.getenv("FORCE_RUN", "false").lower() == "true":
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    force_run = os.environ.get("FORCE_RUN", "false").lower() == "true"
+    if force_run or event_name != "schedule":
         return True
     now_et = datetime.now(ET_TZ)
-    # 뉴욕 정규장 마감 직후(16:15 ~ 17:15 ET) 구간에서만 실행 (서머타임/겨울철 중복 방지)
+    # EDT/EST 이중 cron 중복 방지: 뉴욕 16:15 ~ 17:15 구간에서만 실행
     return now_et.weekday() < 5 and (
         (now_et.hour == 16 and now_et.minute >= 15)
         or (now_et.hour == 17 and now_et.minute <= 15)
     )
 
 
-def fetch_sp500_meta_from_wiki() -> dict:
-    """Wikipedia에서 S&P 500 구성종목(티커 -> 종목명, 섹터) 조회"""
+def fetch_us_daily_ohlcv(yf_ticker: str, period: str = "1y") -> pd.DataFrame:
+    raw = yf.download(yf_ticker, period=period, auto_adjust=False, progress=False)
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+    raw = raw.dropna(subset=["Open", "High", "Low", "Close"]).copy()
+    if raw.empty:
+        return pd.DataFrame()
+    df = pd.DataFrame({
+        "date": [idx.strftime("%Y-%m-%d") for idx in raw.index],
+        "open": raw["Open"].astype(float).values,
+        "high": raw["High"].astype(float).values,
+        "low": raw["Low"].astype(float).values,
+        "close": raw["Close"].astype(float).values,
+        "volume": raw["Volume"].fillna(0).astype(float).values if "Volume" in raw.columns else 0.0,
+    })
+    return df.drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
+
+
+def check_us_market_open_and_get_date() -> tuple[str, pd.DataFrame, pd.DataFrame]:
+    today_et = datetime.now(ET_TZ).strftime("%Y-%m-%d")
+    spx_df = fetch_us_daily_ohlcv("^GSPC", period="1y")
+    ixic_df = fetch_us_daily_ohlcv("^IXIC", period="1y")
+    if spx_df.empty or ixic_df.empty:
+        raise RuntimeError("S&P 500(^GSPC) 또는 나스닥(^IXIC) 지수 데이터를 조회할 수 없습니다.")
+
+    latest_date = str(spx_df.iloc[-1]["date"])
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    force_run = os.environ.get("FORCE_RUN", "false").lower() == "true"
+
+    if latest_date != today_et:
+        if event_name == "schedule" and not force_run:
+            print(f"오늘은 미국 주식시장 휴장일입니다. (ET 오늘: {today_et}, 최근 거래일: {latest_date})")
+            sys.exit(0)
+        print(f"[수동 실행] 현재({today_et} ET) 장전/휴장 상태이므로 직전 마감일({latest_date}) 기준으로 실행합니다.")
+        return latest_date, spx_df, ixic_df
+
+    return today_et, spx_df, ixic_df
+
+
+def fetch_sp500_meta_from_wiki() -> dict[str, dict]:
     url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
     resp = requests.get(url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
@@ -77,13 +265,13 @@ def fetch_sp500_meta_from_wiki() -> dict:
         meta[t] = {
             "name": str(row["Security"]).strip(),
             "sector": str(row["GICS Sector"]).strip(),
+            "sub_industry": str(row.get("GICS Sub-Industry", "")).strip(),
             "yf_ticker": t.replace(".", "-"),
         }
     return meta
 
 
-def fetch_finviz_sp500_up3() -> list[dict]:
-    """Finviz S&P 500 Map 기준 +3% 이상 상승 종목 수집 (페이지네이션 포함)"""
+def fetch_finviz_sp500_up3(sp500_meta: dict) -> list[dict]:
     results = []
     seen = set()
     start = 1
@@ -102,47 +290,45 @@ def fetch_finviz_sp500_up3() -> list[dict]:
             tds = [td.get_text(strip=True) for td in tr.find_all("td")]
             if len(tds) < 10:
                 continue
-            ticker = tds[1]
+            ticker = tds[1].strip()
             if not ticker or ticker in seen:
                 continue
             seen.add(ticker)
-            pct_str = tds[9].replace("%", "").replace("+", "").strip()
-            try:
-                pct = float(pct_str)
-            except ValueError:
-                continue
+            pct = parse_number(tds[9])
             if pct >= MIN_CHANGE_PCT:
-                results.append(
-                    {
-                        "ticker": ticker,
-                        "name": tds[2],
-                        "sector": tds[3],
-                        "finviz_pct": pct,
-                    }
-                )
+                m_info = sp500_meta.get(ticker, {})
+                results.append({
+                    "ticker": ticker,
+                    "yf_ticker": ticker.replace(".", "-"),
+                    "name": m_info.get("name") or tds[2].strip(),
+                    "sector": m_info.get("sector") or tds[3].strip() or "Other",
+                    "finviz_pct": pct / 100.0,
+                })
                 added += 1
         if added < 20:
             break
         start += 20
+        time.sleep(0.2)
     return results
 
 
-def fetch_up3_tickers_with_fallback(sp500_meta: dict) -> tuple[list[dict], str]:
+def fetch_sp500_up3_candidates(target_date: str) -> tuple[list[dict], str]:
+    sp500_meta = fetch_sp500_meta_from_wiki()
     try:
-        rows = fetch_finviz_sp500_up3()
+        rows = fetch_finviz_sp500_up3(sp500_meta)
         if rows:
-            for r in rows:
-                r["yf_ticker"] = r["ticker"].replace(".", "-")
-            return rows, "Finviz S&P500 Screener (Map +3% 기준)"
+            rows.sort(key=lambda x: -x["finviz_pct"])
+            for idx, r in enumerate(rows, start=1):
+                r["raw_rank"] = idx
+            return rows, "Finviz S&P 500 Map (+3%↑)"
     except Exception as e:
-        print(f"[WARN] Finviz 수집 실패, yfinance 전종목 폴백 실행: {e}")
+        print(f"[참고] Finviz 직접 조회 실패({e}) → S&P 500 전 종목 yfinance 폴백 전환")
 
-    # 폴백: S&P 500 전 종목 최근 5거래일 일괄 다운로드 후 당일 +3% 이상 필터
     yf_tickers = [v["yf_ticker"] for v in sp500_meta.values()]
     rev_map = {v["yf_ticker"]: k for k, v in sp500_meta.items()}
     data = yf.download(
         yf_tickers,
-        period="5d",
+        period="10d",
         group_by="ticker",
         auto_adjust=False,
         threads=True,
@@ -152,697 +338,1889 @@ def fetch_up3_tickers_with_fallback(sp500_meta: dict) -> tuple[list[dict], str]:
     for yt in yf_tickers:
         try:
             sub = data[yt].dropna(subset=["Close"])
-            if len(sub) < 2:
+            sub = sub[sub.index.strftime("%Y-%m-%d") <= target_date]
+            if len(sub) < 2 or sub.index[-1].strftime("%Y-%m-%d") != target_date:
                 continue
             prev_c = float(sub["Close"].iloc[-2])
             curr_c = float(sub["Close"].iloc[-1])
+            if prev_c <= 0:
+                continue
             pct = (curr_c - prev_c) / prev_c * 100.0
             if pct >= MIN_CHANGE_PCT:
                 orig = rev_map[yt]
-                rows.append(
-                    {
-                        "ticker": orig,
-                        "name": sp500_meta[orig]["name"],
-                        "sector": sp500_meta[orig]["sector"],
-                        "yf_ticker": yt,
-                        "finviz_pct": round(pct, 2),
-                    }
-                )
+                rows.append({
+                    "ticker": orig,
+                    "yf_ticker": yt,
+                    "name": sp500_meta[orig]["name"],
+                    "sector": sp500_meta[orig]["sector"],
+                    "finviz_pct": pct / 100.0,
+                })
         except Exception:
             continue
-    rows.sort(key=lambda x: x["finviz_pct"], reverse=True)
-    return rows, "S&P500 전종목 yfinance 폴백 (+3% 기준)"
+
+    rows.sort(key=lambda x: -x["finviz_pct"])
+    for idx, r in enumerate(rows, start=1):
+        r["raw_rank"] = idx
+    return rows, "S&P 500 전종목 yfinance 폴백 (+3%↑)"
 
 
-# ---------------------------------------------------------
-# 2. 추세추종 v3 기술지표 계산 (20일선 SMA20 / 50일선 SMA50)
-# ---------------------------------------------------------
-def compute_indicators(df: pd.DataFrame, bench_df: pd.DataFrame) -> dict | None:
-    df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
-    if len(df) < 60:
+def fetch_earnings_risk(yf_ticker: str, target_date: str) -> dict:
+    """yfinance 실적발표일(Earnings) 10거래일(약 14캘린더일) 이내 여부 점검"""
+    info = {
+        "next_date": "미확인",
+        "within_10d": False,
+        "status": "일정 미확인(진입 전 확인)",
+        "risk_lvl": "낮음",
+        "judge": "통과",
+        "memo": "진입 전 야후파이낸스/트레이딩뷰에서 차기 실적발표일(10거래일 이내 여부) 최종 확인",
+    }
+    try:
+        tk = yf.Ticker(yf_ticker)
+        base_dt = pd.to_datetime(target_date).date()
+        next_dt = None
+
+        cal = tk.calendar
+        if isinstance(cal, dict) and cal.get("Earnings Date"):
+            ed_list = cal["Earnings Date"]
+            if not isinstance(ed_list, list):
+                ed_list = [ed_list]
+            future_dates = []
+            for d in ed_list:
+                try:
+                    dd = pd.to_datetime(d).date()
+                    if dd >= base_dt:
+                        future_dates.append(dd)
+                except Exception:
+                    pass
+            if future_dates:
+                next_dt = min(future_dates)
+
+        if next_dt is None:
+            ed_df = tk.get_earnings_dates(limit=4)
+            if ed_df is not None and not ed_df.empty:
+                future_dates = [idx.date() for idx in ed_df.index if idx.date() >= base_dt]
+                if future_dates:
+                    next_dt = min(future_dates)
+
+        if next_dt is not None:
+            cal_days = (next_dt - base_dt).days
+            biz_days = len(pd.bdate_range(base_dt, next_dt)) - 1
+            nd_str = next_dt.strftime("%Y-%m-%d")
+            info["next_date"] = nd_str
+            if biz_days <= 10:
+                info["within_10d"] = True
+                info["status"] = f"{nd_str} (D-{biz_days}거래일)"
+                info["risk_lvl"] = "상"
+                info["judge"] = "주의(회피권장)"
+                info["memo"] = f"실적발표까지 {biz_days}거래일({cal_days}일) 남음 → 10거래일 이내 오버나잇 갭 리스크, 신규 진입 보류 또는 소량 제한"
+            else:
+                info["status"] = f"{nd_str} (D-{biz_days}거래일)"
+                info["risk_lvl"] = "낮음"
+                info["judge"] = "통과"
+                info["memo"] = f"차기 실적발표({nd_str})까지 {biz_days}거래일 여유 → 10거래일 이내 갭 이벤트 없음"
+    except Exception:
+        pass
+    return info
+
+
+# ==============================================================================
+# 2. 추세추종 v3 지표 계산 · 4분류 · 패턴 판별
+# ==============================================================================
+def build_weekly_df(df_daily: pd.DataFrame) -> pd.DataFrame:
+    tmp = df_daily.copy()
+    tmp["dt"] = pd.to_datetime(tmp["date"])
+    iso = tmp["dt"].dt.isocalendar()
+    tmp["yw"] = iso.year.astype(str) + "-W" + iso.week.astype(str).str.zfill(2)
+    w = tmp.groupby("yw", sort=True).agg(
+        start_date=("date", "first"),
+        end_date=("date", "last"),
+        open=("open", "first"),
+        high=("high", "max"),
+        low=("low", "min"),
+        close=("close", "last"),
+        volume=("volume", "sum"),
+        days=("date", "count"),
+    ).reset_index()
+    w["wcr"] = (w["close"] - w["low"]) / (w["high"] - w["low"]).replace(0, pd.NA)
+    w["wcr"] = w["wcr"].fillna(1.0)
+    return w
+
+
+def analyze_single_us_stock(cand: dict, spx_df: pd.DataFrame, target_date: str) -> dict | None:
+    df = fetch_us_daily_ohlcv(cand["yf_ticker"], period="1y")
+    if df.empty:
+        return None
+    df = df[df["date"] <= target_date].reset_index(drop=True)
+    if df.empty or str(df.iloc[-1]["date"]) != target_date:
         return None
 
-    df["PrevClose"] = df["Close"].shift(1)
-    df["ChgPct"] = df["Close"].pct_change()
-    df["SMA20"] = df["Close"].rolling(20).mean()
-    df["SMA50"] = df["Close"].rolling(50).mean()
-    df["SMA150"] = df["Close"].rolling(150).mean()
-
-    tr1 = df["High"] - df["Low"]
-    tr2 = (df["High"] - df["PrevClose"]).abs()
-    tr3 = (df["Low"] - df["PrevClose"]).abs()
-    df["TR"] = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    df["ATR14"] = df["TR"].rolling(14).mean()
-    df["ADR20"] = ((df["High"] - df["Low"]) / df["Low"]).rolling(20).mean()
-    df["VolMA50"] = df["Volume"].rolling(50).mean()
-    df["DCR"] = np.where(
-        df["High"] > df["Low"],
-        (df["Close"] - df["Low"]) / (df["High"] - df["Low"]),
-        0.5,
-    )
-
-    # 벤치마크(^GSPC) 대비 RS 라인 및 26주(130거래일) RSNH
-    aligned = pd.DataFrame({"stock": df["Close"]}).join(
-        bench_df[["Close"]].rename(columns={"Close": "bench"}), how="inner"
-    )
-    aligned["RS"] = aligned["stock"] / aligned["bench"]
-    rs_130 = aligned["RS"].tail(130)
-    rsnh = (
-        "Y"
-        if len(rs_130) >= 20 and rs_130.iloc[-1] >= rs_130.max() * 0.999
-        else "N"
-    )
-
     last = df.iloc[-1]
-    close = float(last["Close"])
-    high = float(last["High"])
-    low = float(last["Low"])
-    vol = float(last["Volume"])
-    chg_pct = float(last["ChgPct"]) * 100.0 if pd.notna(last["ChgPct"]) else 0.0
-    dollar_vol_m = (close * vol) / 1e6
-    high_52w = float(df["High"].tail(252).max())
-    low_52w = float(df["Low"].tail(252).min())
-    from_52w_high = (close - high_52w) / high_52w
-    dcr = float(last["DCR"])
+    prev_close = float(df.iloc[-2]["close"]) if len(df) >= 2 else float(last["open"])
+    close_p = float(last["close"])
+    high_p = float(last["high"])
+    low_p = float(last["low"])
+    open_p = float(last["open"])
+    vol = float(last["volume"])
+    chg_pct = (close_p - prev_close) / prev_close if prev_close > 0 else cand["finviz_pct"]
 
-    sma20 = float(last["SMA20"]) if pd.notna(last["SMA20"]) else close
-    sma50 = float(last["SMA50"]) if pd.notna(last["SMA50"]) else close
-    sma150 = (
-        float(last["SMA150"])
-        if pd.notna(last["SMA150"])
-        else float(df["Close"].mean())
-    )
-    atr14 = (
-        float(last["ATR14"])
-        if pd.notna(last["ATR14"]) and last["ATR14"] > 0
-        else max(high - low, 0.01)
-    )
-    adr20 = float(last["ADR20"]) if pd.notna(last["ADR20"]) else 0.0
-    vol_ma50 = (
-        float(last["VolMA50"])
-        if pd.notna(last["VolMA50"]) and last["VolMA50"] > 0
-        else vol
-    )
+    tv_usd_m = (close_p * vol) / 1e6
+    high52 = max(float(df["high"].tail(252).max()), high_p)
+    low52 = float(df["low"].tail(252).min())
+    dd_from_52h = (close_p - high52) / high52 if high52 > 0 else -1.0
+    dcr = 1.0 if high_p == low_p else (close_p - low_p) / (high_p - low_p)
 
-    # 50일 U/D 거래량비
-    tail50 = df.tail(50)
-    up_vol = float(tail50.loc[tail50["Close"] >= tail50["PrevClose"], "Volume"].sum())
-    dn_vol = float(tail50.loc[tail50["Close"] < tail50["PrevClose"], "Volume"].sum())
-    ud_ratio = round(up_vol / dn_vol, 2) if dn_vol > 0 else 9.99
+    # 전체 1년 데이터 기반 이동평균선 · ATR 선계산 (최근 50거래일 원장 앞행도 실측값 유지)
+    df["prev_close"] = df["close"].shift(1)
+    df["sma20"] = df["close"].rolling(20).mean()
+    df["sma50"] = df["close"].rolling(50).mean()
+    df["sma150"] = df["close"].rolling(150).mean()
 
-    atr_ext = (close - sma50) / atr14
-    stage2 = close > sma50 and sma50 > sma150 and len(df) >= 150
-    is_new_ipo = len(df) < 20
+    tr1 = df["high"] - df["low"]
+    tr2 = (df["high"] - df["prev_close"]).abs()
+    tr3 = (df["low"] - df["prev_close"]).abs()
+    df["tr"] = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    df["atr14"] = df["tr"].rolling(14).mean()
 
-    # 4분류 (A / B / C / 탈락)
-    if close < MIN_PRICE_USD or dollar_vol_m < MIN_DOLLAR_VOL_M or dcr < 0.40:
-        group = "탈락"
-        reason = "1차 컷 미달(가격/거래대금/DCR)"
-    elif is_new_ipo:
-        group = "B군(신규상장관찰)"
-        reason = "거래이력 부족"
-    elif from_52w_high >= -0.25 and stage2:
+    sma20 = float(df["sma20"].iloc[-1]) if pd.notna(df["sma20"].iloc[-1]) else 0.0
+    sma50 = float(df["sma50"].iloc[-1]) if pd.notna(df["sma50"].iloc[-1]) else 0.0
+    sma150 = float(df["sma150"].iloc[-1]) if pd.notna(df["sma150"].iloc[-1]) else 0.0
+    sma150_prev = float(df["sma150"].iloc[-6]) if len(df) >= 156 and pd.notna(df["sma150"].iloc[-6]) else sma150
+
+    is_ipo_2w = "Y" if len(df) <= 10 else "N"
+    is_aligned = "Y" if (len(df) >= 150 and close_p > sma50 > sma150 and sma150 >= sma150_prev * 0.995) else "N"
+
+    # 4대 핵심 선별지표 실측
+    df["day_range_pct"] = (df["high"] / df["low"].replace(0, pd.NA)) - 1.0
+    adr20 = float(df["day_range_pct"].tail(20).mean()) if len(df) >= 20 else float(df["day_range_pct"].mean())
+    adr10 = float(df["day_range_pct"].tail(10).mean()) if len(df) >= 10 else adr20
+
+    recent50 = df.tail(50)
+    up_vol = float(recent50.loc[recent50["close"] > recent50["prev_close"], "volume"].sum())
+    dn_vol = float(recent50.loc[recent50["close"] < recent50["prev_close"], "volume"].sum())
+    ud_vol = round(up_vol / dn_vol, 2) if dn_vol > 0 else (9.99 if up_vol > 0 else 0.0)
+
+    merged = pd.merge(df[["date", "close"]], spx_df[["date", "close"]], on="date", suffixes=("_s", "_i"))
+    rsnh = "N"
+    if len(merged) >= 20:
+        merged["rs"] = merged["close_s"] / merged["close_i"].replace(0, pd.NA)
+        lookback = merged["rs"].tail(130)
+        if float(lookback.iloc[-1]) >= float(lookback.max()) * 0.999:
+            rsnh = "Y"
+
+    atr14 = float(df["atr14"].iloc[-1]) if pd.notna(df["atr14"].iloc[-1]) else float(df["tr"].mean())
+    atr_ext = round((close_p - sma50) / atr14, 2) if (sma50 > 0 and atr14 > 0) else 0.0
+    avg_vol_50 = float(recent50["volume"].mean()) if len(recent50) > 0 else vol
+    vol_ratio = round(vol / avg_vol_50, 2) if avg_vol_50 > 0 else 1.0
+
+    # 4분류 및 패턴 판정 (미국장 기준: $10 / $20M / DCR 40% / C군 $50M)
+    if close_p < MIN_PRICE_USD:
+        group, pattern = "탈락", "탈락-저가/유동성"
+    elif tv_usd_m < MIN_TV_USD_M:
+        group, pattern = "탈락", "탈락-유동성"
+    elif dcr < 0.40:
+        group, pattern = "탈락", "탈락-윗꼬리(DCR)"
+    elif is_ipo_2w == "Y":
+        group, pattern = "B군(신규상장관찰)", "B-신규상장"
+    elif dd_from_52h >= -0.25 and is_aligned == "Y":
         group = "A군(타점대기)"
-        reason = "52주 신고가 근접 정배열"
-    elif vol >= vol_ma50 * 1.5 and dollar_vol_m >= 50.0:
+        df_w = build_weekly_df(df)
+        pattern = "A-IW"
+        if len(df_w) >= 4:
+            c3 = df_w["close"].tail(3).values
+            if min(c3) > 0 and (max(c3) - min(c3)) / min(c3) <= 0.015:
+                pattern = "A-3WT"
+            elif close_p <= sma20 * 1.05:
+                pattern = "A-재시험"
+    elif tv_usd_m >= MIN_C_TV_USD_M:
         group = "C군(CC추적)"
-        reason = "대량 거래 반등(주봉 HL 대기)"
+        pattern = "C-CC승격" if (sma50 > sma150 > 0) else "C-CC1단계"
     else:
-        group = "탈락"
-        reason = "정배열/신고가 기준 미달"
+        group, pattern = "탈락", "탈락-역배열"
 
-    # 4대 지표 채점
-    s_adr = 1 if 0.035 <= adr20 <= 0.080 else 0
-    s_ud = 1 if ud_ratio >= 1.20 else 0
-    s_rsnh = 1 if rsnh == "Y" else 0
-    s_atr = 1 if atr_ext <= 5.0 else 0
-    score = s_adr + s_ud + s_rsnh + s_atr
-
-    # 조건부 타점 (당일 고점 돌파 +0.1% 버퍼 / 손절 -7.5%)
-    entry_px = round(high * 1.001, 2)
-    stop_px = round(entry_px * 0.925, 2)
-    stop_pct = (entry_px - stop_px) / entry_px
-
-    if group != "A군(타점대기)":
-        final_grade = "관찰(매수보류)" if "군" in group else "탈락제외"
-    elif atr_ext > 7.0 or stop_pct > 0.08:
-        final_grade = "추격금지(리스크/과열)"
-    elif score >= 3:
-        final_grade = "최우선진입(S)"
-    elif score == 2:
-        final_grade = "진입가능(A)"
+    if group != "탈락":
+        entry_p = us_up_buffer(high_p)
+        stop_p = us_round(entry_p * 0.925)
+        sl_pct = (entry_p - stop_p) / entry_p if entry_p > 0 else 0.075
+        risk_qty = int((ACCOUNT_EQUITY * DEFAULT_RISK_PCT) / max(entry_p - stop_p, 0.01))
+        cap_qty = int((ACCOUNT_EQUITY * MAX_POS_WEIGHT) / max(entry_p, 0.01))
+        rec_qty = min(risk_qty, cap_qty)
+        target_7atr = us_round(sma50 + 7 * atr14) if (sma50 > 0 and atr14 > 0) else us_round(entry_p * 1.25)
+        target_8atr = us_round(sma50 + 8 * atr14) if (sma50 > 0 and atr14 > 0) else us_round(entry_p * 1.30)
     else:
-        final_grade = "보류(지표미달)"
+        entry_p, stop_p, sl_pct, rec_qty, target_7atr, target_8atr = None, None, None, 0, None, None
+
+    score = (
+        (1 if 0.035 <= adr20 <= 0.08 else 0)
+        + (1 if ud_vol >= 1.2 else 0)
+        + (1 if rsnh == "Y" else 0)
+        + (1 if (sma50 > 0 and atr_ext <= 5.0) else 0)
+    )
+
+    earnings_info = fetch_earnings_risk(cand["yf_ticker"], target_date) if group == "A군(타점대기)" else None
+
+    if group == "탈락":
+        reason_map = {
+            "탈락-저가/유동성": f"주가 ${close_p:,.2f}(<$10) 1차 컷",
+            "탈락-유동성": f"거래대금 ${tv_usd_m:,.1f}M (< $20M 유동성 컷)",
+            "탈락-윗꼬리(DCR)": f"당일 DCR {dcr*100:.1f}% (< 40% 긴 윗꼬리 컷)",
+            "탈락-역배열": f"고점대비 {dd_from_52h*100:.1f}% 역배열 및 거래대금 ${tv_usd_m:,.1f}M(<$50M)",
+        }
+        memo = f"{cand['raw_rank']}위 | 탈락: {reason_map.get(pattern, pattern)}"
+    elif group == "A군(타점대기)":
+        earn_tag = f" · 실적 {earnings_info['status']}" if earnings_info else ""
+        memo = (
+            f"{cand['raw_rank']}위 | ★ A군({pattern}) · 50일SMA ${sma50:,.2f}, ATR14 ${atr14:,.2f}, "
+            f"ADR20 {adr20*100:.1f}%, U/D {ud_vol:.2f}, RSNH={rsnh}, 이격 {atr_ext:.2f}ATR{earn_tag} · "
+            f"예상진입 ${entry_p:,.2f} / 손절 ${stop_p:,.2f} (-{sl_pct*100:.1f}%, 0.5R {rec_qty}주) · 1차목표 ${target_7atr:,.2f}"
+        )
+    elif group == "B군(신규상장관찰)":
+        memo = (
+            f"{cand['raw_rank']}위 | B군 신규상장(상장 {len(df)}거래일, ${tv_usd_m:,.1f}M) · "
+            f"첫 베이스 형성 후 돌파 대기 · 예상진입 ${entry_p:,.2f} / 손절 ${stop_p:,.2f} (-{sl_pct*100:.1f}%, 0.5R {rec_qty}주)"
+        )
+    else:
+        memo = (
+            f"{cand['raw_rank']}위 | C군 {pattern} · 거래대금 ${tv_usd_m:,.1f}M, 고점대비 {dd_from_52h*100:.1f}% · "
+            f"주봉 HL 확인 대기 · 예상진입 ${entry_p:,.2f} / 손절 ${stop_p:,.2f} (-{sl_pct*100:.1f}%, 0.5R {rec_qty}주)"
+        )
 
     return {
-        "trade_date": df.index[-1].strftime("%Y-%m-%d"),
-        "close": round(close, 2),
-        "open": round(float(last["Open"]), 2),
-        "high": round(high, 2),
-        "low": round(low, 2),
-        "chg_pct": round(chg_pct / 100.0, 4),
-        "volume": int(vol),
-        "dollar_vol_m": round(dollar_vol_m, 1),
-        "high_52w": round(high_52w, 2),
-        "low_52w": round(low_52w, 2),
-        "from_52w_high": round(from_52w_high, 4),
-        "dcr": round(dcr, 4),
-        "sma20": round(sma20, 2),
-        "sma50": round(sma50, 2),
-        "sma150": round(sma150, 2),
-        "atr14": round(atr14, 2),
-        "adr20": round(adr20, 4),
-        "ud_ratio": ud_ratio,
-        "up_vol": int(up_vol),
-        "dn_vol": int(dn_vol),
-        "rsnh": rsnh,
-        "atr_ext": round(atr_ext, 2),
-        "stage2": "Y" if stage2 else "N",
-        "is_new_ipo": "Y" if is_new_ipo else "N",
-        "group": group,
-        "score": score,
-        "s_adr": s_adr,
-        "s_ud": s_ud,
-        "s_rsnh": s_rsnh,
-        "s_atr": s_atr,
-        "entry_px": entry_px,
-        "stop_px": stop_px,
-        "stop_pct": round(stop_pct, 4),
-        "final_grade": final_grade,
-        "reason": reason,
-        "vol_ratio": round(vol / vol_ma50, 2),
-        "df": df.tail(130).copy(),  # 약 6개월 일봉 원장
+        "date": target_date, "raw_rank": cand["raw_rank"],
+        "code": cand["ticker"], "yf_ticker": cand["yf_ticker"], "name": cand["name"],
+        "market": "S&P500", "sector": cand["sector"],
+        "earnings": earnings_info,
+        "open": us_round(open_p), "close": us_round(close_p), "chg_pct": chg_pct,
+        "high": us_round(high_p), "low": us_round(low_p),
+        "high52": us_round(high52), "low52": us_round(low52),
+        "tv_m": round(tv_usd_m, 1),
+        "dd_from_52h": dd_from_52h, "dcr": dcr, "vol": vol, "vol_ratio": vol_ratio,
+        "aligned": is_aligned, "ipo_2w": is_ipo_2w, "group": group, "pattern": pattern,
+        "adr20": round(adr20, 4), "adr10": round(adr10, 4),
+        "ud_vol": ud_vol, "up_vol_50": up_vol, "dn_vol_50": dn_vol,
+        "rsnh": rsnh, "atr_ext": atr_ext, "score": score,
+        "sma20": us_round(sma20), "sma50": us_round(sma50),
+        "sma150": us_round(sma150), "atr14": us_round(atr14),
+        "entry_p": entry_p, "stop_p": stop_p, "sl_pct": sl_pct, "rec_qty": rec_qty,
+        "target_7atr": target_7atr, "target_8atr": target_8atr,
+        "memo": memo, "df_daily": df,
     }
 
 
-# ---------------------------------------------------------
-# 3. 엑셀 재계산(XML <v> 캐시 100% 주입) 및 6단계 자동 검증 게이트
-# ---------------------------------------------------------
-def recalculate_with_libreoffice(xlsx_path: str) -> str:
-    out_dir = os.path.dirname(os.path.abspath(xlsx_path))
-    tmp_dir = os.path.join(out_dir, "_recalc")
-    os.makedirs(tmp_dir, exist_ok=True)
-    cmd = [
-        "libreoffice",
-        "--headless",
-        "--convert-to",
-        "xlsx",
-        "--outdir",
-        tmp_dir,
-        xlsx_path,
+# ==============================================================================
+# 3. Google Apps Script 웹 앱 연동 (미국장 전용 매매일지 로드 · 날짜 폴더 업로드)
+# ==============================================================================
+def gas_call(payload: dict) -> dict:
+    url = os.environ.get("GAS_WEBAPP_URL", "").strip()
+    secret = os.environ.get("GAS_SECRET", "").strip()
+    root_folder_id = os.environ.get("GOOGLE_DRIVE_FOLDER_ID", "").strip()
+    if not url or not secret or not root_folder_id:
+        raise ValueError("환경변수 GAS_WEBAPP_URL, GAS_SECRET, GOOGLE_DRIVE_FOLDER_ID 설정을 확인하세요.")
+    if not url.endswith("/exec"):
+        print(f"[경고] GAS_WEBAPP_URL 이 '/exec' 로 끝나지 않습니다: {url}")
+
+    body = {**payload, "secret": secret, "root_folder_id": root_folder_id}
+    resp = requests.post(url, json=body, timeout=90, allow_redirects=True)
+    resp.raise_for_status()
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise RuntimeError(
+            "Apps Script가 JSON 대신 HTML/일반 텍스트를 반환했습니다. "
+            f"응답 일부: {resp.text[:300]}"
+        ) from e
+
+    if not data.get("ok"):
+        raise RuntimeError(f"Apps Script 오류: {data.get('error', data)}")
+    return data
+
+
+def _extract_journal_rows(wb_val, wb_raw, sheet_name: str, carry_only_open: bool = False) -> list[dict]:
+    ws_val = wb_val[sheet_name]
+    ws_raw = wb_raw[sheet_name]
+    entries = []
+    for r in range(5, 105):
+        no = ws_val.cell(row=r, column=1).value
+        name = ws_val.cell(row=r, column=4).value
+        if not no or not name:
+            continue
+        status = str(ws_val.cell(row=r, column=16).value or "미보유").strip()
+        if carry_only_open and status not in ("보유중", "미보유"):
+            continue
+
+        entry_p = parse_number(ws_val.cell(row=r, column=8).value)
+        raw_sl = ws_raw.cell(row=r, column=9).value
+        val_sl = ws_val.cell(row=r, column=9).value
+        init_sl = parse_number(val_sl) if val_sl not in (None, "") else (
+            parse_number(raw_sl) if isinstance(raw_sl, (int, float)) else us_round(entry_p * 0.925)
+        )
+
+        raw_tsl = ws_raw.cell(row=r, column=15).value
+        val_tsl = ws_val.cell(row=r, column=15).value
+        trail_sl_manual = isinstance(raw_tsl, (int, float))
+        trail_sl = parse_number(val_tsl) if val_tsl not in (None, "") else (
+            float(raw_tsl) if trail_sl_manual else init_sl
+        )
+
+        entries.append({
+            "no": int(no),
+            "entry_date": str(ws_val.cell(row=r, column=2).value or "")[:10],
+            "exit_date": str(ws_val.cell(row=r, column=3).value or "")[:10],
+            "name": str(name).strip(),
+            "pattern": str(ws_val.cell(row=r, column=5).value or "A-IW"),
+            "acct": parse_number(ws_val.cell(row=r, column=6).value) or ACCOUNT_EQUITY,
+            "risk_pct": parse_number(ws_val.cell(row=r, column=7).value) or DEFAULT_RISK_PCT,
+            "entry_p": entry_p,
+            "init_sl": init_sl,
+            "qty": int(parse_number(ws_val.cell(row=r, column=12).value)),
+            "cur_p": parse_number(ws_val.cell(row=r, column=14).value) or entry_p,
+            "trail_sl": trail_sl,
+            "trail_sl_manual": trail_sl_manual or (trail_sl > init_sl and init_sl > 0),
+            "status": status,
+            "target1": parse_number(ws_val.cell(row=r, column=21).value),
+        })
+    return entries
+
+
+def load_latest_us_journal_via_gas(target_date: str) -> list[dict]:
+    """미국장 전용 매매일지(매매일지_US_YYYYMM) 로드 및 월 변경 시 미청산 종목 자동 이월"""
+    ym = target_date.replace("-", "")[:6]
+    sheet_name = f"매매일지_US_{ym}"
+    tmp_path = "_prev_us_journal.xlsx"
+    try:
+        res = gas_call({
+            "action": "latest_journal",
+            "target_date": target_date,
+            "market": "US",
+            "folder_suffix": "_US",
+        })
+        if not res.get("found"):
+            print("[미국장 매매일지 로드] 직전 파일 없음 (신규 시작)")
+            return []
+
+        with open(tmp_path, "wb") as fh:
+            fh.write(base64.b64decode(res["content_base64"]))
+
+        wb_val = openpyxl.load_workbook(tmp_path, data_only=True)
+        wb_raw = openpyxl.load_workbook(tmp_path, data_only=False)
+
+        # 한국장 매매일지 혼입 차단: 반드시 매매일지_US_* 시트만 인정
+        us_sheets = sorted([s for s in wb_val.sheetnames if s.startswith("매매일지_US_")])
+        if not us_sheets:
+            print("[미국장 매매일지 로드] 직전 파일에 '매매일지_US_*' 시트 없음 (한국장 혼입 방지, 신규 시작)")
+            return []
+
+        if sheet_name in wb_val.sheetnames:
+            entries = _extract_journal_rows(wb_val, wb_raw, sheet_name, carry_only_open=False)
+            print(f"[미국장 매매일지 로드] {res.get('folder_name', '')} / {res.get('filename', '')} ({len(entries)}건)")
+            return entries
+
+        # 월 변경 시 직전 월 미국장 시트에서 미청산(보유중/미보유)만 이월
+        prev_sheet = us_sheets[-1]
+        carried = _extract_journal_rows(wb_val, wb_raw, prev_sheet, carry_only_open=True)
+        for new_no, item in enumerate(carried, start=1):
+            item["no"] = new_no
+        print(f"[미국장 매매일지 월이월] {prev_sheet} → {sheet_name} (미청산 {len(carried)}건 이월)")
+        return carried
+    except Exception as e:
+        print(f"[미국장 매매일지 로드 참고] 직전 일지 로드 스킵: {e}")
+        return []
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def upload_xlsx_via_gas(date_str: str, local_path: str) -> str:
+    with open(local_path, "rb") as fh:
+        b64 = base64.b64encode(fh.read()).decode("ascii")
+    res = gas_call({
+        "action": "upload",
+        "date_str": date_str,
+        "filename": os.path.basename(local_path),
+        "content_base64": b64,
+    })
+    return res.get("link", "")
+
+
+def update_us_journal_entries(entries: list[dict], new_a_stocks: list[dict], target_date: str) -> list[dict]:
+    updated, active_tickers = [], set()
+    for e in entries:
+        e = dict(e)
+        status = e["status"]
+        # 종목명 열 형식: "OKTA (Okta, Inc.)" 또는 "OKTA"에서 티커 추출
+        ticker_key = e["name"].split(" ")[0].strip()
+        if status in ("보유중", "미보유") and e["entry_date"] < target_date:
+            active_tickers.add(ticker_key)
+            df = fetch_us_daily_ohlcv(ticker_key.replace(".", "-"), period="10d")
+            if not df.empty:
+                df = df[df["date"] <= target_date]
+                if not df.empty and str(df.iloc[-1]["date"]) == target_date:
+                    row = df.iloc[-1]
+                    open_p, low_p, close_p = float(row["open"]), float(row["low"]), float(row["close"])
+                    applied_sl = e["trail_sl"] if e["trail_sl"] > 0 else (
+                        e["init_sl"] if e["init_sl"] > 0 else us_round(e["entry_p"] * 0.925)
+                    )
+                    if low_p <= applied_sl:
+                        e["exit_date"] = target_date
+                        e["cur_p"] = us_round(open_p if open_p < applied_sl else applied_sl)
+                        e["status"] = "청산" if status == "보유중" else "가상청산"
+                    else:
+                        e["cur_p"] = us_round(close_p)
+        updated.append(e)
+
+    next_no = max([x["no"] for x in updated], default=0) + 1
+    for st in new_a_stocks:
+        if st["code"] in active_tickers:
+            continue
+        entry_p = st["close"]
+        init_sl = us_round(entry_p * 0.925)
+        risk_qty = int((ACCOUNT_EQUITY * DEFAULT_RISK_PCT) / max(entry_p - init_sl, 0.01))
+        cap_qty = int((ACCOUNT_EQUITY * MAX_POS_WEIGHT) / max(entry_p, 0.01))
+        updated.append({
+            "no": next_no, "entry_date": target_date, "exit_date": "",
+            "name": f"{st['code']} ({st['name']})", "pattern": st["pattern"],
+            "acct": ACCOUNT_EQUITY, "risk_pct": DEFAULT_RISK_PCT,
+            "entry_p": entry_p, "init_sl": init_sl, "qty": min(risk_qty, cap_qty),
+            "cur_p": entry_p, "trail_sl": init_sl, "trail_sl_manual": False,
+            "status": "미보유",
+            "target1": st["target_7atr"] or us_round(entry_p * 1.25),
+        })
+        active_tickers.add(st["code"])
+        next_no += 1
+
+    return updated
+
+
+# ==============================================================================
+# 4. 5시트 메인 엑셀 생성 (한국장 완전판 양식 100% 동일 · 미국장 USD)
+# ==============================================================================
+def build_us_main_workbook(
+    target_date: str,
+    source_label: str,
+    stocks: list[dict],
+    journal_entries: list[dict],
+    spx_df: pd.DataFrame,
+    ixic_df: pd.DataFrame,
+) -> str:
+    wb = openpyxl.Workbook()
+    cache_map = {}
+    mmdd = target_date.replace("-", "")[4:8]
+    yyyymm = target_date.replace("-", "")[:6]
+    sheet1_name = f"1_일일스크리닝_{mmdd}"
+    journal_name = f"매매일지_US_{yyyymm}"
+
+    s_last, s_prev = spx_df.iloc[-1], spx_df.iloc[-2]
+    n_last, n_prev = ixic_df.iloc[-1], ixic_df.iloc[-2]
+    s_chg = (s_last["close"] - s_prev["close"]) / s_prev["close"] * 100
+    n_chg = (n_last["close"] - n_prev["close"]) / n_prev["close"] * 100
+
+    sec_map = {}
+    for st in stocks:
+        sec_map.setdefault(st["sector"], []).append(st)
+    top_secs = sorted(
+        sec_map.items(),
+        key=lambda kv: (-len(kv[1]), -sum(1 for x in kv[1] if x["group"] == "A군(타점대기)")),
+    )[:7]
+
+    # --- Sheet 0: 0_시장진단_포스처 ---
+    ws0 = wb.active
+    ws0.title = "0_시장진단_포스처"
+    ws0.merge_cells("A1:K1")
+    ws0["A1"] = f"추세추종 v3 — {target_date} 미국장(S&P 500) 시장 환경 진단 · 랠리 품질 9대 점검 · 5단계 포스처 (0_시장진단_포스처)"
+    style_range(ws0, 1, 1, 11, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws0.row_dimensions[1].height = 30
+
+    ws0.merge_cells("A2:K2")
+    ws0["A2"] = (
+        f"원칙: 개별 종목 차트를 보기 전에 반드시 ① 랠리 품질 9대 기준, ② 스트레스 테스트/호재 반응, ③ 섹터 건강도를 먼저 점검하세요. "
+        f"| 마감({target_date}): S&P 500 {s_last['close']:,.2f}({s_chg:+.2f}%) · 나스닥 {n_last['close']:,.2f}({n_chg:+.2f}%)"
+    )
+    style_range(ws0, 1, 2, 11, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+    ws0.row_dimensions[2].height = 22
+
+    ws0.merge_cells("A4:E4")
+    ws0["A4"] = "1. 스트레스 테스트 · 기대치 파괴 & 매매 모드 판별"
+    style_range(ws0, 1, 4, 5, 4, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    ws0["A5"], ws0["B5"] = "진단 항목", "현재 상태 (드롭다운)"
+    ws0.merge_cells("C5:E5")
+    ws0["C5"] = f"세부 해석 및 {target_date} 기준 메모"
+    style_range(ws0, 1, 5, 5, 5, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    a_cnt = sum(1 for x in stocks if x["group"] == "A군(타점대기)")
+    top_sec_names = ", ".join([x[0] for x in top_secs[:3]]) or "해당없음"
+    rally_items = [
+        (1, "신규 돌파의 후속 강세 유지", "충족(Met)" if a_cnt >= 2 else "형성중(Forming)", f"{target_date} S&P 500 +3%↑ 중 A군(52주 신고가 근접 정배열) {a_cnt}종목 출현"),
+        (2, "FTD 이후 52주 신고가 > 신저가 지속", "형성중(Forming)", f"S&P 500 {s_last['close']:,.2f}({s_chg:+.2f}%) · 나스닥 {n_last['close']:,.2f}({n_chg:+.2f}%) 마감"),
+        (3, "유동성 복귀에 따른 일간 변동폭 축소", "미충족(Not Met)", "개별 주도주 일중 변동성(ADR) 확대 구간 여부 지속 점검"),
+        (4, "고성장 그룹의 시장 주도", "충족(Met)" if a_cnt >= 1 else "형성중(Forming)", f"당일 S&P 500 +3%↑ 상위 섹터 군집: {top_sec_names}"),
+        (5, "오버나잇 갭 1% 미만 축소", "형성중(Forming)", "지수 시초가 갭 안정 여부 지속 점검"),
+        (6, "결정적인 주봉 양봉 (Decisive Candle)", "충족(Met)" if (s_chg > 0 and n_chg > 0) else "형성중(Forming)", f"{target_date} 미국 지수 종가 흐름 반영"),
+        (7, "주도 성장 섹터의 150일선(30주) 회복 및 유지", "충족(Met)", "주도 섹터 내 150일선(30주) 상회 유지 여부 점검"),
+        (8, "하락 주도 섹터 20일선(SMA20) 돌파", "형성중(Forming)", "주요 하락 섹터 단기 추세 전환 테스트 구간"),
+        (9, "약세(눌림) 시 즉각적인 매수 유입", "형성중(Forming)", "장중 눌림목 지지 및 스트레스 테스트 지속 관찰"),
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    recalc_path = os.path.join(tmp_dir, os.path.basename(xlsx_path))
-    os.replace(recalc_path, xlsx_path)
-    return xlsx_path
+    met_cnt = sum(1 for r in rally_items if r[2] == "충족(Met)")
+    form_cnt = sum(1 for r in rally_items if r[2] == "형성중(Forming)")
+    exec_mode_str = "공격모드(Step 3~5: 1.0R 정상)" if met_cnt >= 6 else "테스트모드(Step 2: 0.5R 파일럿)"
 
-
-def audit_individual_workbook(xlsx_path: str) -> None:
-    """개별 종목 고정 4시트 6단계 자동 검토 게이트"""
-    wb_f = openpyxl.load_workbook(xlsx_path, data_only=False)
-    wb_v = openpyxl.load_workbook(xlsx_path, data_only=True)
-
-    # Gate 1: 시트명 & 4번 탭 A~P 16열 고정
-    expected_sheets = [
-        "1_종합_스크리닝_대시보드",
-        "2_타점시나리오_사이징",
-        "3_주봉_3주타이트",
-        "4_일별시세_원장",
+    s1_rows = [
+        ("첫 스트레스 테스트 (갭하락일)", "통과(음전->양전)", "초기 반등 후 첫 갭하락일 매수 유입 여부 (실패 시 부정적 기대치 파괴 → 현금 확보)", True, None),
+        ("실적/호재 반응 (Catalyst)", "혼조(선별적)", "좋은 뉴스/실적에 매도가 쏟아지면 '호재에매도(경고)' 선택 → RS 추적 전용", True, None),
+        ("3:1 브레드스 스러스트 (+4%/-4%)", "미발생", "약세장 돌파 전환 트리거: 하루 +4%↑ vs -4%↓ 비율 3:1 이상 출현 여부", True, None),
+        ("랠리 품질 9대 점수 (자동)", '=COUNTIF(C14:C22,"충족(Met)")&"충족 / "&COUNTIF(C14:C22,"형성중(Forming)")&"형성중"', "하단 9대 체크리스트 실시간 집계 (6개 이상 충족 시 본격 추세 확증)", False, f"{met_cnt}충족 / {form_cnt}형성중"),
+        ("★ 시장 환경 실행 모드 (자동)", '=IF(OR(B6="실패(기대치파괴)",B7="호재에매도(경고)"),"RS추적전용(Step 1: 매수중단)",IF(COUNTIF(C14:C22,"충족(Met)")>=6,"공격모드(Step 3~5: 1.0R 정상)","테스트모드(Step 2: 0.5R 파일럿)"))', "예측 배제: 시장이 보상을 증명할 때만 노출도 확대 (Step 2 권장 15~35%)", False, exec_mode_str),
     ]
-    assert wb_f.sheetnames == expected_sheets, f"[Gate 1 FAIL] 시트명 불일치: {wb_f.sheetnames}"
-    ws4 = wb_f["4_일별시세_원장"]
-    assert ws4.max_column == 16, f"[Gate 1 FAIL] 4번 시트 열 수 오류: {ws4.max_column} (기대: 16)"
+    for idx, (item, val, memo, is_inp, cached) in enumerate(s1_rows, start=6):
+        ws0[f"A{idx}"], ws0[f"B{idx}"] = item, val
+        if cached is not None:
+            set_cached(cache_map, ws0.title, f"B{idx}", cached)
+        ws0.merge_cells(f"C{idx}:E{idx}")
+        ws0[f"C{idx}"] = memo
+        style_range(ws0, 1, idx, 5, idx, font=FONT_BOLD if idx == 10 else FONT_DATA, fill=FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws0[f"B{idx}"].alignment = ALIGN_C
+        if is_inp:
+            ws0[f"B{idx}"].fill = FILL_YELLOW
+        elif idx == 10:
+            ws0[f"B{idx}"].fill = PatternFill("solid", fgColor=YELLOW_BG)
+            ws0[f"B{idx}"].font = Font(name="Malgun Gothic", size=9.5, bold=True, color=YELLOW_TXT)
+        ws0.row_dimensions[idx].height = 24
 
-    # Gate 2: 데이터 영역 공란 0개 확인 (병합 제목셀의 보조셀 제외)
-    for sname in expected_sheets:
-        ws = wb_f[sname]
-        for row in ws.iter_rows(min_row=1, max_row=ws.max_row, min_col=1, max_col=ws.max_column):
-            for cell in row:
-                if isinstance(cell, MergedCell):
-                    continue
-                assert cell.value is not None and str(cell.value) != "", (
-                    f"[Gate 2 FAIL] 공란 발견: {sname}!{cell.coordinate}"
-                )
+    ws0.merge_cells("G4:K4")
+    ws0["G4"] = f"4. 섹터 반등 건강도 판별 ({target_date} S&P 500 +3%↑ 상위 섹터)"
+    style_range(ws0, 7, 4, 11, 4, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    for i, h in enumerate(["섹터 / 업종명", "50일선 상회%", "150일선 상회%", "52주 신고가 (Y/N)", "건강도 자동 판정 (수식)"], start=7):
+        ws0.cell(row=5, column=i, value=h)
+    style_range(ws0, 7, 5, 11, 5, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
 
-    # Gate 3: XML <v> 캐시값 100% 주입 확인
+    for idx, (sec_name, st_list) in enumerate(top_secs, start=6):
+        n_s = len(st_list)
+        pct_50 = sum(1 for x in st_list if x["sma50"] > 0 and x["close"] > x["sma50"]) / n_s
+        pct_150 = sum(1 for x in st_list if x["sma150"] > 0 and x["close"] > x["sma150"]) / n_s
+        has_nh = "Y" if any(x["dd_from_52h"] >= -0.05 or x["group"] == "A군(타점대기)" for x in st_list) else "N"
+        health_lbl = (
+            "건강(Green: 주도섹터)" if (pct_50 >= 0.6 and pct_150 >= 0.6 and has_nh == "Y")
+            else ("보통(Yellow: 선별관찰)" if (pct_50 >= 0.4 and pct_150 >= 0.4) else "위험(Red: 과매도/투기)")
+        )
+        ws0.cell(row=idx, column=7, value=f"{sec_name} ({n_s}종목)")
+        ws0.cell(row=idx, column=8, value=pct_50).number_format = "0.0%"
+        ws0.cell(row=idx, column=9, value=pct_150).number_format = "0.0%"
+        ws0.cell(row=idx, column=10, value=has_nh)
+        ws0.cell(row=idx, column=11, value=f'=IF(AND(H{idx}>=0.6,I{idx}>=0.6,J{idx}="Y"),"건강(Green: 주도섹터)",IF(AND(H{idx}>=0.4,I{idx}>=0.4),"보통(Yellow: 선별관찰)","위험(Red: 과매도/투기)"))')
+        set_cached(cache_map, ws0.title, f"K{idx}", health_lbl)
+        style_range(ws0, 7, idx, 11, idx, font=FONT_DATA, fill=FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws0.cell(row=idx, column=7).alignment = ALIGN_L
+        if idx > 10:
+            ws0.row_dimensions[idx].height = 22
+
+    ws0.conditional_formatting.add("K6:K12", CellIsRule(operator="equal", formula=['"건강(Green: 주도섹터)"'], fill=PatternFill("solid", fgColor=GREEN_BG), font=Font(bold=True, color=GREEN_TXT)))
+    ws0.conditional_formatting.add("K6:K12", CellIsRule(operator="equal", formula=['"보통(Yellow: 선별관찰)"'], fill=PatternFill("solid", fgColor=YELLOW_BG), font=Font(bold=True, color=YELLOW_TXT)))
+    ws0.conditional_formatting.add("K6:K12", CellIsRule(operator="equal", formula=['"위험(Red: 과매도/투기)"'], fill=PatternFill("solid", fgColor=RED_BG), font=Font(bold=True, color=RED_TXT)))
+
+    ws0.merge_cells("A12:F12")
+    ws0["A12"] = f"2. 랠리 품질 9대 체크리스트 (Rally Quality Checklist — {target_date} 기준)"
+    style_range(ws0, 1, 12, 6, 12, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    ws0["A13"], ws0["B13"], ws0["C13"] = "No", "랠리 품질 검증 항목", "현재 판정 (드롭다운)"
+    ws0.merge_cells("D13:K13")
+    ws0["D13"] = f"판단 기준 및 {target_date} 시장 관찰 메모"
+    style_range(ws0, 1, 13, 11, 13, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    for idx, (no, title, st_val, memo) in enumerate(rally_items, start=14):
+        ws0[f"A{idx}"], ws0[f"B{idx}"], ws0[f"C{idx}"] = no, title, st_val
+        ws0.merge_cells(f"D{idx}:K{idx}")
+        ws0[f"D{idx}"] = memo
+        style_range(ws0, 1, idx, 11, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws0[f"A{idx}"].alignment = ALIGN_C
+        ws0[f"C{idx}"].alignment = ALIGN_C
+        ws0[f"C{idx}"].fill = FILL_YELLOW
+        ws0.row_dimensions[idx].height = 22
+
+    ws0.merge_cells("A24:K24")
+    ws0["A24"] = "3. 5단계 포스처(Posture) & 점진적 노출(Progressive Exposure) 기준표"
+    style_range(ws0, 1, 24, 11, 24, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    ws0["A25"], ws0["B25"], ws0["C25"], ws0["D25"] = "포스처 단계", "신호등", "권장 노출도", "허용 리스크"
+    ws0.merge_cells("E25:K25")
+    ws0["E25"] = "핵심 실행 전술"
+    style_range(ws0, 1, 25, 11, 25, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+    postures = [
+        ("Step 1: Defensive", "RED", "0% ~ 10%", "0% (중단)", "현금 90~100%, Open Heat 2%↓, 약세장 RS 리스트 추적 전용"),
+        ("Step 2: Testing", "YELLOW", "15% ~ 35%", "0.5R", "초기 반등/휩소 구간: 돌파 추격 금지, 주도 섹터 수축·눌림 파일럿"),
+        ("Step 3: Building", "GREEN", "40% ~ 60%", "0.75~1.0R", "+1R 쿠션 확보 & 스트레스 테스트 통과 시 핵심 주도주 비중 확대"),
+        ("Step 4: Pressing", "GREEN", "65% ~ 85%", "1.0R", "브레드스 확산 확인: 정피라미드 불타기 & 20일/50일선 트레일링"),
+        ("Step 5: Full Offense", "GREEN", "90% ~ 100%", "1.0R", "강한 추세 극대화 (Open Heat 5%↓, 7~8ATR 과열 시 강세 분할 익절)"),
+    ]
+    for idx, (step, sig, exp, rsk, tact) in enumerate(postures, start=26):
+        ws0[f"A{idx}"], ws0[f"B{idx}"], ws0[f"C{idx}"], ws0[f"D{idx}"] = step, sig, exp, rsk
+        ws0.merge_cells(f"E{idx}:K{idx}")
+        ws0[f"E{idx}"] = tact
+        style_range(ws0, 1, idx, 11, idx, font=FONT_BOLD if idx == 27 else FONT_DATA, fill=PatternFill("solid", fgColor=YELLOW_BG) if idx == 27 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws0[f"A{idx}"].alignment = ALIGN_L
+        ws0[f"E{idx}"].alignment = ALIGN_L
+        ws0.row_dimensions[idx].height = 22
+
+    dv_r = DataValidation(type="list", formula1='"충족(Met),형성중(Forming),미충족(Not Met)"', allow_blank=True)
+    ws0.add_data_validation(dv_r)
+    dv_r.add("C14:C22")
+    for i, w in enumerate([28, 22, 18, 16, 16, 4, 24, 15, 15, 15, 22], start=1):
+        ws0.column_dimensions[get_column_letter(i)].width = w
+    ws0.freeze_panes = "A3"
+
+    # --- Sheet 1: 1_일일스크리닝_MMDD (S&P 500 +3%↑ 전 종목 동적 행 지원, 최소 20행) ---
+    last_s1_row = max(24, 4 + len(stocks))
+    ws1 = wb.create_sheet(sheet1_name)
+    ws1.merge_cells("A1:AA1")
+    ws1["A1"] = f"추세추종 v3 — {target_date} 정규장 종가 기준 S&P 500 +3% 이상 상승 전 종목 스크리닝 ({sheet1_name})"
+    style_range(ws1, 1, 1, 27, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws1.row_dimensions[1].height = 30
+
+    ws1.merge_cells("A2:T2")
+    ws1["A2"] = (
+        f"기준: {source_label} 전 종목({len(stocks)}종목) | 1차 컷: $10↑ · 거래대금 $20M↑ · DCR 40%↑ "
+        f"| 계좌 ${ACCOUNT_EQUITY:,.0f}(비중상한 25%, Step 2 {DEFAULT_RISK_PCT*100:.1f}%)"
+    )
+    style_range(ws1, 1, 2, 20, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+
+    ws1.merge_cells("U2:AA2")
+    ws1["U2"] = '="현재 시장 모드: "&\'0_시장진단_포스처\'!B10'
+    set_cached(cache_map, ws1.title, "U2", f"현재 시장 모드: {exec_mode_str}")
+    style_range(ws1, 21, 2, 27, 2, font=Font(name="Malgun Gothic", size=9.5, bold=True, color=YELLOW_TXT), fill=PatternFill("solid", fgColor=YELLOW_BG), alignment=ALIGN_C)
+    ws1.row_dimensions[2].height = 24
+
+    ws1.merge_cells("A3:P3"); ws1["A3"] = f"1. {target_date} S&P 500 +3%↑ 상승 전 종목 & 4분류 (A군 / B군 / C군 / 탈락)"
+    style_range(ws1, 1, 3, 16, 3, font=FONT_SEC, fill=FILL_SEC, border=BORDER_ALL, alignment=ALIGN_L)
+    ws1.merge_cells("Q3:U3"); ws1["Q3"] = "2. ★ 4대 선별지표 (50거래일 실측)"
+    style_range(ws1, 17, 3, 21, 3, font=FONT_SEC, fill=PatternFill("solid", fgColor=BLUE_BG), border=BORDER_ALL, alignment=ALIGN_C)
+    ws1.merge_cells("V3:AA3"); ws1["V3"] = "3. 조건부 타점 · 8% 리스크 & 최종 진입 판정"
+    style_range(ws1, 22, 3, 27, 3, font=FONT_SEC, fill=PatternFill("solid", fgColor=GREEN_BG), border=BORDER_ALL, alignment=ALIGN_C)
+
+    headers_s1 = [
+        "기준일", "티커", "종목명", "시장", "섹터",
+        "종가($)", "등락률", "고가($)", "저가($)", "52주 고가($)",
+        "거래대금\n($M)", "52주 고점대비\n(수식)", "당일 DCR\n(수식)", "정배열\n(50>150)", "신규상장\n2주내",
+        "자동 분류\n(수식)", "ADR%\n(20일)", "U/D Vol\n(50일)", "RSNH\n(26주)", "50일선 ATR\n이격도",
+        "지표점수\n(수식)", "예상 진입가\n($)", "예상 손절가\n($)", "예상 손절폭\n(수식)", "최종 진입 판정\n(수식)",
+        "실적 · 섹터건강도 · 타점 전략 메모", "등급/패턴",
+    ]
+    for ci, h in enumerate(headers_s1, start=1):
+        ws1.cell(row=4, column=ci, value=h)
+    style_range(ws1, 1, 4, 27, 4, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+    ws1.row_dimensions[4].height = 30
+
+    for idx in range(5, last_s1_row + 1):
+        pos = idx - 5
+        if pos < len(stocks):
+            st = stocks[pos]
+            ws1.cell(row=idx, column=1, value=st["date"])
+            ws1.cell(row=idx, column=2, value=st["code"])
+            ws1.cell(row=idx, column=3, value=st["name"])
+            ws1.cell(row=idx, column=4, value=st["market"])
+            ws1.cell(row=idx, column=5, value=st["sector"])
+            ws1.cell(row=idx, column=6, value=st["close"]).number_format = FMT_USD
+            ws1.cell(row=idx, column=7, value=st["chg_pct"]).number_format = "+0.0%;-0.0%;0.0%"
+            ws1.cell(row=idx, column=8, value=st["high"]).number_format = FMT_USD
+            ws1.cell(row=idx, column=9, value=st["low"]).number_format = FMT_USD
+            ws1.cell(row=idx, column=10, value=st["high52"]).number_format = FMT_USD
+            ws1.cell(row=idx, column=11, value=st["tv_m"]).number_format = "$#,##0.0"
+            ws1.cell(row=idx, column=14, value=st["aligned"])
+            ws1.cell(row=idx, column=15, value=st["ipo_2w"])
+            if st["group"] == "A군(타점대기)":
+                ws1.cell(row=idx, column=17, value=st["adr20"]).number_format = "0.0%"
+                ws1.cell(row=idx, column=18, value=st["ud_vol"]).number_format = "0.00"
+                ws1.cell(row=idx, column=19, value=st["rsnh"])
+                ws1.cell(row=idx, column=20, value=st["atr_ext"]).number_format = '0.00"배"'
+            if st["entry_p"] is not None:
+                ws1.cell(row=idx, column=22, value=st["entry_p"]).number_format = FMT_USD
+                ws1.cell(row=idx, column=23, value=st["stop_p"]).number_format = FMT_USD
+            ws1.cell(row=idx, column=26, value=st["memo"])
+            ws1.cell(row=idx, column=27, value=st["pattern"])
+
+            set_cached(cache_map, ws1.title, f"L{idx}", st["dd_from_52h"])
+            set_cached(cache_map, ws1.title, f"M{idx}", st["dcr"])
+            set_cached(cache_map, ws1.title, f"P{idx}", st["group"])
+            set_cached(cache_map, ws1.title, f"U{idx}", f"{st['score']}/4" if st["group"] == "A군(타점대기)" else "0/4")
+            if st["sl_pct"] is not None:
+                set_cached(cache_map, ws1.title, f"X{idx}", st["sl_pct"])
+            if st["group"] == "탈락":
+                final_j = "탈락제외"
+            elif st["group"] == "B군(신규상장관찰)":
+                final_j = "B군관찰(첫베이스대기)"
+            elif st["group"] == "C군(CC추적)":
+                final_j = "CC관찰(매수보류)"
+            elif st["sl_pct"] > 0.08 or st["atr_ext"] > 7:
+                final_j = "추격금지(리스크/과열)"
+            elif st["score"] >= 3:
+                final_j = "최우선진입(S)"
+            elif st["score"] == 2:
+                final_j = "진입가능(A)"
+            else:
+                final_j = "보류(지표미달)"
+            set_cached(cache_map, ws1.title, f"Y{idx}", final_j)
+
+        ws1.cell(row=idx, column=12, value=f'=IF(J{idx}="","",(F{idx}-J{idx})/J{idx})').number_format = "0.0%"
+        ws1.cell(row=idx, column=13, value=f'=IF(F{idx}="","",IF(H{idx}=I{idx},1,(F{idx}-I{idx})/(H{idx}-I{idx})))').number_format = "0.0%"
+        ws1.cell(row=idx, column=16, value=f'=IF(C{idx}="","",IF(OR(F{idx}<{MIN_PRICE_USD},K{idx}<{MIN_TV_USD_M},M{idx}<0.4),"탈락",IF(O{idx}="Y","B군(신규상장관찰)",IF(AND(L{idx}>=-0.25,N{idx}="Y"),"A군(타점대기)",IF(K{idx}>={MIN_C_TV_USD_M},"C군(CC추적)","탈락")))))')
+        ws1.cell(row=idx, column=21, value=f'=IF(C{idx}="","",IF(AND(ISNUMBER(Q{idx}),Q{idx}>=0.035,Q{idx}<=0.08),1,0)+IF(AND(ISNUMBER(R{idx}),R{idx}>=1.2),1,0)+IF(S{idx}="Y",1,0)+IF(AND(ISNUMBER(T{idx}),T{idx}<=5),1,0)&"/4")')
+        ws1.cell(row=idx, column=24, value=f'=IF(OR(V{idx}="",W{idx}=""),"",(V{idx}-W{idx})/V{idx})').number_format = "0.0%"
+        ws1.cell(row=idx, column=25, value=f'=IF(P{idx}="","",IF(P{idx}="탈락","탈락제외",IF(P{idx}="B군(신규상장관찰)","B군관찰(첫베이스대기)",IF(P{idx}="C군(CC추적)","CC관찰(매수보류)",IF(OR(X{idx}>0.08,AND(ISNUMBER(T{idx}),T{idx}>7)),"추격금지(리스크/과열)",IF(COUNTA(Q{idx}:T{idx})<4,"1차통과(지표확인)",IF(VALUE(LEFT(U{idx},1))>=3,"최우선진입(S)",IF(VALUE(LEFT(U{idx},1))=2,"진입가능(A)","보류(지표미달)"))))))))')
+
+        style_range(ws1, 1, idx, 27, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws1.cell(row=idx, column=2).font = FONT_BOLD
+        ws1.cell(row=idx, column=3).alignment = ALIGN_L
+        ws1.cell(row=idx, column=3).font = FONT_BOLD
+        ws1.cell(row=idx, column=5).alignment = ALIGN_L
+        ws1.cell(row=idx, column=26).alignment = ALIGN_L
+        for nc in [6, 7, 8, 9, 10, 11, 12, 13, 22, 23, 24]:
+            ws1.cell(row=idx, column=nc).alignment = ALIGN_R
+        ws1.row_dimensions[idx].height = 24
+
+    ws1.conditional_formatting.add(f"P5:P{last_s1_row}", CellIsRule(operator="equal", formula=['"A군(타점대기)"'], fill=PatternFill("solid", fgColor=GREEN_BG), font=Font(bold=True, color=GREEN_TXT)))
+    ws1.conditional_formatting.add(f"P5:P{last_s1_row}", CellIsRule(operator="equal", formula=['"B군(신규상장관찰)"'], fill=PatternFill("solid", fgColor=BLUE_BG), font=Font(bold=True, color=BLUE_TXT)))
+    ws1.conditional_formatting.add(f"P5:P{last_s1_row}", CellIsRule(operator="equal", formula=['"C군(CC추적)"'], fill=PatternFill("solid", fgColor=YELLOW_BG), font=Font(bold=True, color=YELLOW_TXT)))
+    ws1.conditional_formatting.add(f"P5:P{last_s1_row}", CellIsRule(operator="equal", formula=['"탈락"'], fill=PatternFill("solid", fgColor=GRAY_BG), font=Font(color=GRAY_TXT)))
+
+    leg_hdr_r = last_s1_row + 2
+    ws1.merge_cells(f"A{leg_hdr_r}:AA{leg_hdr_r}"); ws1[f"A{leg_hdr_r}"] = "4. 추세추종 v3 전체 등급 · 패턴 주석표 (용어 및 대응 기준)"
+    style_range(ws1, 1, leg_hdr_r, 27, leg_hdr_r, font=FONT_SEC, fill=FILL_SEC, border=BORDER_ALL, alignment=ALIGN_L)
+    th_r = leg_hdr_r + 1
+    ws1.merge_cells(f"A{th_r}:C{th_r}"); ws1[f"A{th_r}"] = "등급/패턴 코드"
+    ws1.merge_cells(f"D{th_r}:F{th_r}"); ws1[f"D{th_r}"] = "패턴 명칭"
+    ws1.merge_cells(f"G{th_r}:P{th_r}"); ws1[f"G{th_r}"] = "핵심 구조 및 판별 기준"
+    ws1.merge_cells(f"Q{th_r}:AA{th_r}"); ws1[f"Q{th_r}"] = "매수 트리거 · 대응 전략"
+    style_range(ws1, 1, th_r, 27, th_r, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    legends = [
+        ("A-IW", "인사이드 위크 (Inside Week)", "직전 강한 주봉 양봉 범위 내에 이번 주 고·저가가 수축하고 거래량이 감소하며 WCR 50% 이상으로 마감한 응축 패턴", "인사이드 위크 주봉 고점 상향 돌파(+0.1~0.5% 버퍼) 시 진입, 주봉 저점 이탈 시 손절(8% 한도)"),
+        ("A-3WT", "3주 타이트 (3-Weeks Tight)", "3주 연속 주봉 종가 격차가 1.5% 이내로 좁게 밀집하며 50일선(SMA50) 위에서 지지받는 패턴", "3주 수축 구간 최고점 거래량 동반 돌파 시 진입, 수축 구간 최저점 또는 50일선 이탈 시 손절"),
+        ("A-재시험", "저항→지지 전환 (S/R Flip)", "대량 거래 돌파 후 거래량이 감소하며 기존 피봇 라인을 재시험하고 20일·50일선 이중 지지를 받는 패턴", "피봇 터치 후 반등 양봉 또는 직전 고점 돌파 시 진입, 피봇 하단 2~3% 또는 주봉 아래꼬리 저점 손절"),
+        ("B-신규상장", "신규상장 관찰 (IPO 베이스)", "상장 2주 이내 극고변동성 종목으로 주봉 이평선 이력이 부족해 추격 매수 위험이 큰 구간", "즉시 진입 금지. 첫 베이스(수축·지지 구간) 형성 및 변동폭 안정화 확인 전까지 별도 관찰"),
+        ("C-CC1단계", "성격 변화 1단계 (Character Change)", "장기 하락·역배열 구간(52주 고점 대비 -25% 초과)에서 대량 거래($50M 이상)로 첫 반등이 출현한 단계", "즉시 매수 금지. C_CC추적 폴더에서 주봉 저점 높이기(Higher Low) 형성 여부 추적"),
+        ("C-CC승격", "성격 변화 승격 (CC→A군)", "CC 1단계 이후 1) 대량 거래 반등, 2) 주봉 저점 높이기(HL), 3) 첫 20일·50일선 지지 3가지 증거가 모두 확인된 단계", "A_타점대기 승격 후 첫 지지 이평선 반등 또는 단기 피봇 돌파 시 진입, 직전 HL 저점 하단 손절"),
+        ("피라미딩", "정피라미드 불타기 (Pyramiding)", "1차 진입가 대비 +5~10%(또는 +1R) 수익 쿠션 확보 상태에서 20일·50일선 눌림 또는 단기 수축 돌파가 재출현한 구간", "50%→30%→20% 또는 60%→40% 추가 매수 후 전체 평단 직상단으로 스탑 상향(Free Roll 전환)"),
+        ("탈락-유동성 / 저가", "유동성·저가주 탈락 컷", "당일 거래대금 $20M 미만 또는 주가 $10 미만(저가주)에 해당하는 1차 즉시 탈락 대상", "매매 및 차트 재확인 즉시 제외"),
+        ("탈락-윗꼬리(DCR)", "긴 윗꼬리 탈락 컷 (DCR < 40%)", "장중 급등 후 고점 매물 출회로 당일 종가가 일중 변동폭의 하위 40% 미만에서 마감한 분배형 캔들", "추격 매수 금지 및 즉시 제외"),
+        ("탈락-역배열", "역배열·단발성 급등 탈락", "52주 고점 대비 -25% 초과 또는 정배열 미충족 상태이면서 C군 대량 거래 기준($50M 이상)도 미달한 단발성 급등주", "차트 재확인 금지 및 제외"),
+    ]
+    for offset, (c_l, n_l, d_l, s_l) in enumerate(legends, start=1):
+        rr = th_r + offset
+        ws1.merge_cells(f"A{rr}:C{rr}"); ws1[f"A{rr}"] = c_l
+        ws1.merge_cells(f"D{rr}:F{rr}"); ws1[f"D{rr}"] = n_l
+        ws1.merge_cells(f"G{rr}:P{rr}"); ws1[f"G{rr}"] = d_l
+        ws1.merge_cells(f"Q{rr}:AA{rr}"); ws1[f"Q{rr}"] = s_l
+        style_range(ws1, 1, rr, 27, rr, font=FONT_DATA, fill=FILL_ZEBRA if rr % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws1[f"A{rr}"].alignment = ALIGN_C
+        ws1[f"A{rr}"].font = FONT_BOLD
+        ws1.row_dimensions[rr].height = 24
+
+    for i, w in enumerate([11, 9, 22, 9, 20, 11, 8, 11, 11, 11, 12, 11, 9, 9, 8, 16, 10, 10, 8, 10, 8, 11, 11, 10, 18, 54, 15], start=1):
+        ws1.column_dimensions[get_column_letter(i)].width = w
+    ws1.freeze_panes = "D5"
+    ws1.auto_filter.ref = f"A4:AA{last_s1_row}"
+
+    # --- Sheet 2: 매매일지_US_YYYYMM (미국장 전용 USD) ---
+    ws2 = wb.create_sheet(journal_name)
+    ws2.merge_cells("A1:U1")
+    ws2["A1"] = f"추세추종 v3 — 미국장 실전 매매일지 & 1% 사이징(25% 상한) · Open Heat 관리 ({journal_name} · {target_date} 기준)"
+    style_range(ws2, 1, 1, 21, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws2.row_dimensions[1].height = 30
+
+    ws2.merge_cells("A2:U2")
+    ws2["A2"] = (
+        f"원칙: 편입 종목은 청산 후에도 삭제하지 않고 월별 미국장 탭({journal_name})으로 보존·이월 관리합니다. "
+        f"기준 계좌총액 ${ACCOUNT_EQUITY:,.0f} (Step 2 0.5R=${ACCOUNT_EQUITY*0.005:,.0f} / 기본 1R=${ACCOUNT_EQUITY*0.01:,.0f}, 25% 비중 상한=${ACCOUNT_EQUITY*MAX_POS_WEIGHT:,.0f})."
+    )
+    style_range(ws2, 1, 2, 21, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+
+    headers_s2 = [
+        "No", "진입일", "청산일\n(보유시 공란)", "티커 (종목명)", "등급/패턴",
+        "진입당시\n계좌총액($)", "허용 리스크\n(%)", "진입가\n(평단,$)", "초기 손절가\n(-7.5% 수식)", "초기 손절폭\n(수식)",
+        "권장 매수수량\n(1R·25%상한)", "실제 매수\n수량(주)", "총 매수금액\n(수식,$)", "현재가 /\n청산가($)", "현재 트레일링\n스탑(갱신,$)",
+        "보유 상태\n(실제/가상)", "평가·실현\n손익($)", "수익률\n(수식)", "R배수\n(손익비)", "열린 리스크\nOpen Heat($)",
+        "1차 목표가\n(50일선+7ATR)",
+    ]
+    for ci, h in enumerate(headers_s2, start=1):
+        ws2.cell(row=4, column=ci, value=h)
+    style_range(ws2, 1, 4, 21, 4, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+    ws2.row_dimensions[4].height = 32
+
+    for r in range(5, 105):
+        ws2.cell(row=r, column=9, value=us_sl_formula(r)).number_format = FMT_USD
+        ws2.cell(row=r, column=10, value=f'=IF(OR(H{r}="",I{r}=""),"",(H{r}-I{r})/H{r})').number_format = "0.0%"
+        ws2.cell(row=r, column=11, value=f'=IF(OR(A{r}="",H{r}="",I{r}="",H{r}<=I{r}),"",MIN(INT((F{r}*G{r})/(H{r}-I{r})),INT((F{r}*0.25)/H{r})))').number_format = "#,##0"
+        ws2.cell(row=r, column=13, value=f'=IF(OR(H{r}="",L{r}=""),"",H{r}*L{r})').number_format = FMT_USD
+        ws2.cell(row=r, column=15, value=f'=IF(I{r}="","",I{r})').number_format = FMT_USD
+        ws2.cell(row=r, column=17, value=f'=IF(OR(H{r}="",L{r}="",N{r}=""),"",(N{r}-H{r})*L{r})').number_format = FMT_USD_PNL
+        ws2.cell(row=r, column=18, value=f'=IF(OR(H{r}="",N{r}=""),"",(N{r}-H{r})/H{r})').number_format = "+0.0%;-0.0%;0.0%"
+        ws2.cell(row=r, column=19, value=f'=IF(OR(H{r}="",I{r}="",N{r}="",H{r}<=I{r}),"",(N{r}-H{r})/(H{r}-I{r}))').number_format = '+0.00"R";-0.00"R";0.00"R"'
+        ws2.cell(row=r, column=20, value=f'=IF(P{r}="보유중",MAX(0,(H{r}-O{r})*L{r}),IF(A{r}="","",0))').number_format = FMT_USD
+
+    hold_cnt, hold_invested, total_heat, hold_r_list, closed_r_sum = 0, 0.0, 0.0, [], 0.0
+    for idx, e in enumerate(journal_entries, start=5):
+        ep = e["entry_p"]
+        init_sl = us_round(ep * 0.925) if ep > 0 else 0.0
+        trail_sl = e["trail_sl"] if e.get("trail_sl_manual") else init_sl
+        sl_pct = (ep - init_sl) / ep if ep > 0 else 0.0
+        rec_qty = min(
+            int((e["acct"] * e["risk_pct"]) / max(ep - init_sl, 0.01)),
+            int((e["acct"] * MAX_POS_WEIGHT) / max(ep, 0.01)),
+        ) if ep > init_sl else 0
+        tot_amt = round(ep * e["qty"], 2)
+        pnl = round((e["cur_p"] - ep) * e["qty"], 2)
+        ret_pct = (e["cur_p"] - ep) / ep if ep > 0 else 0.0
+        r_mult = (e["cur_p"] - ep) / (ep - init_sl) if ep > init_sl else 0.0
+        open_heat = round(max(0.0, (ep - trail_sl) * e["qty"]), 2) if e["status"] == "보유중" else 0.0
+
+        ws2.cell(row=idx, column=1, value=e["no"])
+        ws2.cell(row=idx, column=2, value=e["entry_date"])
+        if e["exit_date"]:
+            ws2.cell(row=idx, column=3, value=e["exit_date"])
+        ws2.cell(row=idx, column=4, value=e["name"])
+        ws2.cell(row=idx, column=5, value=e["pattern"])
+        ws2.cell(row=idx, column=6, value=e["acct"]).number_format = FMT_USD_INT
+        ws2.cell(row=idx, column=7, value=e["risk_pct"]).number_format = "0.0%"
+        ws2.cell(row=idx, column=8, value=ep).number_format = FMT_USD
+        ws2.cell(row=idx, column=12, value=e["qty"]).number_format = "#,##0"
+        ws2.cell(row=idx, column=14, value=e["cur_p"]).number_format = FMT_USD
+        if e.get("trail_sl_manual"):
+            ws2.cell(row=idx, column=15, value=trail_sl).number_format = FMT_USD
+        else:
+            set_cached(cache_map, ws2.title, f"O{idx}", trail_sl)
+        ws2.cell(row=idx, column=16, value=e["status"])
+        ws2.cell(row=idx, column=21, value=e["target1"]).number_format = FMT_USD
+
+        set_cached(cache_map, ws2.title, f"I{idx}", init_sl)
+        set_cached(cache_map, ws2.title, f"J{idx}", sl_pct)
+        set_cached(cache_map, ws2.title, f"K{idx}", rec_qty)
+        set_cached(cache_map, ws2.title, f"M{idx}", tot_amt)
+        set_cached(cache_map, ws2.title, f"Q{idx}", pnl)
+        set_cached(cache_map, ws2.title, f"R{idx}", ret_pct)
+        set_cached(cache_map, ws2.title, f"S{idx}", r_mult)
+        set_cached(cache_map, ws2.title, f"T{idx}", open_heat)
+
+        if e["status"] == "보유중":
+            hold_cnt += 1
+            hold_invested += tot_amt
+            total_heat += open_heat
+            hold_r_list.append(r_mult)
+        elif e["status"] == "청산":
+            closed_r_sum += r_mult
+
+        style_range(ws2, 1, idx, 21, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws2.cell(row=idx, column=4).alignment = ALIGN_L
+        ws2.cell(row=idx, column=4).font = FONT_BOLD
+        for nc in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21]:
+            ws2.cell(row=idx, column=nc).alignment = ALIGN_R
+        ws2.row_dimensions[idx].height = 23
+
+    dv_st = DataValidation(type="list", formula1='"보유중,청산,미보유,가상청산"', allow_blank=True)
+    ws2.add_data_validation(dv_st)
+    dv_st.add("P5:P104")
+    ws2.conditional_formatting.add("P5:P104", CellIsRule(operator="equal", formula=['"보유중"'], fill=PatternFill("solid", fgColor=GREEN_BG), font=Font(bold=True, color=GREEN_TXT)))
+    ws2.conditional_formatting.add("P5:P104", CellIsRule(operator="equal", formula=['"청산"'], fill=PatternFill("solid", fgColor=BLUE_BG), font=Font(bold=True, color=BLUE_TXT)))
+    ws2.conditional_formatting.add("P5:P104", CellIsRule(operator="equal", formula=['"미보유"'], fill=PatternFill("solid", fgColor=YELLOW_BG), font=Font(bold=True, color=YELLOW_TXT)))
+    ws2.conditional_formatting.add("P5:P104", CellIsRule(operator="equal", formula=['"가상청산"'], fill=PatternFill("solid", fgColor=RED_BG), font=Font(bold=True, color=RED_TXT)))
+
+    for i, w in enumerate([6, 12, 12, 22, 11, 14, 10, 11, 12, 10, 12, 10, 13, 11, 12, 11, 13, 10, 10, 13, 13], start=1):
+        ws2.column_dimensions[get_column_letter(i)].width = w
+    ws2.freeze_panes = "E5"
+
+    # --- Sheet 3: 3_피드백_대시보드 ---
+    ws3 = wb.create_sheet("3_피드백_대시보드")
+    ws3.merge_cells("A1:E1")
+    ws3["A1"] = f"추세추종 v3 — 계좌 피드백 · 5단계 통합 포스처 · {target_date} S&P 500 +3%↑ 대시보드"
+    style_range(ws3, 1, 1, 5, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws3.row_dimensions[1].height = 30
+
+    ws3.merge_cells("A2:E2")
+    ws3["A2"] = f"시트 0(시장진단) · 시트 1({target_date} S&P 500 +3%↑) · {journal_name}이 실시간 연동됩니다. 매주 금요일 [B5 현재 총 계좌 평가액]만 업데이트하세요."
+    style_range(ws3, 1, 2, 5, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+
+    ws3.merge_cells("A4:E4")
+    ws3["A4"] = f"1. 계좌 피드백 & 통합 포스처 자동 판정 ({target_date} 기준)"
+    style_range(ws3, 1, 4, 5, 4, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+
+    avg_hold_r = sum(hold_r_list) / len(hold_r_list) if hold_r_list else 0.0
+    if closed_r_sum <= -2 or avg_hold_r <= -0.5:
+        fb_light = "RED (방어: 신규매수 중단)"
+    elif avg_hold_r >= 1 and closed_r_sum >= 0:
+        fb_light = "GREEN (확장: 1.0R 정상)"
+    else:
+        fb_light = "YELLOW (중립: 0.5R 파일럿)"
+
+    if exec_mode_str.startswith("RS추적") or fb_light.startswith("RED"):
+        final_posture = "Step 1: Defensive (노출 0~10% · 매수중단)"
+    elif exec_mode_str.startswith("공격모드") and fb_light.startswith("GREEN"):
+        final_posture = "Step 3~4: Building~Pressing (노출 40~85% · 1.0R)"
+    else:
+        final_posture = "Step 2: Testing (노출 15~35% · 0.5R 파일럿)"
+
+    fb_rows = [
+        ("현재 총 계좌 평가액 (수동입력, USD)", ACCOUNT_EQUITY, FMT_USD_INT, "매주 금요일 또는 진입 전 갱신", True, None),
+        ("현재 보유 종목 수 (실제 보유)", f'=COUNTIF(\'{journal_name}\'!P5:P104,"보유중")', '0"종목"', "집중 관리를 위해 5~7종목 이내 권장 (가상 추적 미보유 별도)", False, hold_cnt),
+        ("현재 주식 투입 비중 (노출도)", f'=IF(B5=0,0,SUMIFS(\'{journal_name}\'!M5:M104,\'{journal_name}\'!P5:P104,"보유중")/B5)', "0.0%", "Step 2(Testing) 권장 노출도 15~35%", False, hold_invested / ACCOUNT_EQUITY),
+        ("계좌 전체 열린 리스크 (Open Heat)", f'=IF(B5=0,0,SUM(\'{journal_name}\'!T5:T104)/B5)', "0.00%", "전 종목 동시 손절 시 타격률 (5% 이하 필수)", False, total_heat / ACCOUNT_EQUITY),
+        ("보유 종목 평균 R배수", f'=IFERROR(AVERAGEIF(\'{journal_name}\'!P5:P104,"보유중",\'{journal_name}\'!S5:S104),0)', '+0.00"R";-0.00"R";0.00"R"', "기존 포지션 수익 쿠션 (+1R 이상 양호)", False, avg_hold_r),
+        ("최근 3주(21일) 청산 누적 R배수", f'=SUMIF(\'{journal_name}\'!P5:P104,"청산",\'{journal_name}\'!S5:S104)', '+0.00"R";-0.00"R";0.00"R"', "최근 시장의 보상 여부 (-2R 이하 경계)", False, closed_r_sum),
+        ("시장 환경 실행 모드 (시트 0 연동)", "='0_시장진단_포스처'!B10", "@", "랠리 품질 9대 점수 & 스트레스 테스트 결과", False, exec_mode_str),
+        ("계좌 피드백 신호등 (자동 판정)", '=IF(OR(B10<=-2,B9<=-0.5),"RED (방어: 신규매수 중단)",IF(AND(B9>=1,B10>=0),"GREEN (확장: 1.0R 정상)","YELLOW (중립: 0.5R 파일럿)"))', "@", "내 계좌가 보상을 받고 있는가 (Feedback Loop)", False, fb_light),
+        ("★ 최종 권장 포스처 (Step 1~5)", '=IF(OR(LEFT(B11,4)="RS추적",LEFT(B12,3)="RED"),"Step 1: Defensive (노출 0~10% · 매수중단)",IF(AND(LEFT(B11,4)="공격모드",LEFT(B12,5)="GREEN"),"Step 3~4: Building~Pressing (노출 40~85% · 1.0R)","Step 2: Testing (노출 15~35% · 0.5R 파일럿)"))', "@", "시트 0 시장환경과 계좌 피드백 교차 판정", False, final_posture),
+    ]
+    for idx, (lbl, val, nfmt, note, is_inp, cached) in enumerate(fb_rows, start=5):
+        ws3[f"A{idx}"], ws3[f"B{idx}"] = lbl, val
+        ws3[f"B{idx}"].number_format = nfmt
+        if cached is not None:
+            set_cached(cache_map, ws3.title, f"B{idx}", cached)
+        ws3.merge_cells(f"C{idx}:E{idx}"); ws3[f"C{idx}"] = note
+        style_range(ws3, 1, idx, 5, idx, font=FONT_BOLD if idx == 13 else FONT_DATA, fill=FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws3[f"B{idx}"].alignment = ALIGN_C
+        if is_inp:
+            ws3[f"B{idx}"].fill = FILL_YELLOW
+        elif idx in (12, 13):
+            ws3[f"B{idx}"].fill = PatternFill("solid", fgColor=YELLOW_BG)
+            ws3[f"B{idx}"].font = Font(name="Malgun Gothic", size=9.5, bold=True, color=YELLOW_TXT)
+        ws3.row_dimensions[idx].height = 23
+
+    ws3.merge_cells("A15:E15")
+    ws3["A15"] = f"2. {target_date} S&P 500 +3%↑ 4분류 현황 (시트 1 자동 연동)"
+    style_range(ws3, 1, 15, 5, 15, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    for ci, h in enumerate(["분류 등급", "종목 수", "구성 비중", "핵심 행동 지침", f"{target_date} 주요 종목"], start=1):
+        ws3.cell(row=16, column=ci, value=h)
+    style_range(ws3, 1, 16, 5, 16, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    def names_by_grp(grp_label):
+        ns = [x["code"] for x in stocks if x["group"] == grp_label]
+        return ", ".join(ns[:8]) + (f" 외 {len(ns)-8}종목" if len(ns) > 8 else "") if ns else "없음"
+
+    denom = len(stocks)
+    cats = [
+        ("A군(타점대기)", "A_타점대기 폴더 이동 · 4대 지표 및 4시트 개별 파일 확인", names_by_grp("A군(타점대기)")),
+        ("B군(신규상장관찰)", "극고변동 신규상장주 · 첫 베이스 형성 전 진입 보류", names_by_grp("B군(신규상장관찰)")),
+        ("C군(CC추적)", "C_CC추적 폴더 이동 · 주말 주봉 저점 높이기(HL) 확인", names_by_grp("C군(CC추적)")),
+        ("탈락", "유동성/저가/긴윗꼬리 즉시 제외 · 차트 재확인 금지", names_by_grp("탈락")),
+    ]
+    for idx, (cat, guide, ex) in enumerate(cats, start=17):
+        cnt_cat = sum(1 for x in stocks if x["group"] == cat)
+        ws3.cell(row=idx, column=1, value=cat)
+        ws3.cell(row=idx, column=2, value=f'=COUNTIF(\'{sheet1_name}\'!P5:P{last_s1_row},"{cat}")').number_format = '0"개"'
+        ws3.cell(row=idx, column=3, value=f'=IF(COUNTA(\'{sheet1_name}\'!C5:C{last_s1_row})=0,0,B{idx}/COUNTA(\'{sheet1_name}\'!C5:C{last_s1_row}))').number_format = "0.0%"
+        set_cached(cache_map, ws3.title, f"B{idx}", cnt_cat)
+        set_cached(cache_map, ws3.title, f"C{idx}", (cnt_cat / denom) if denom > 0 else 0.0)
+        ws3.cell(row=idx, column=4, value=guide)
+        ws3.cell(row=idx, column=5, value=ex)
+        style_range(ws3, 1, idx, 5, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws3.cell(row=idx, column=1).font = FONT_BOLD
+        ws3.cell(row=idx, column=2).alignment = ALIGN_C
+        ws3.cell(row=idx, column=3).alignment = ALIGN_C
+        ws3.row_dimensions[idx].height = 24
+
+    a_enter = [x for x in stocks if x["group"] == "A군(타점대기)" and x["score"] >= 2 and x["atr_ext"] <= 7]
+    a_enter_txt = ", ".join([f"{x['code']}({'S' if x['score'] >= 3 else 'A'})" for x in a_enter]) or "금일 진입후보 없음"
+    ws3.cell(row=21, column=1, value="★ A군 조건부 진입후보")
+    ws3.cell(row=21, column=2, value=f'=COUNTIF(\'{sheet1_name}\'!Y5:Y{last_s1_row},"최우선진입(S)")+COUNTIF(\'{sheet1_name}\'!Y5:Y{last_s1_row},"진입가능(A)")').number_format = '0"개"'
+    ws3.cell(row=21, column=3, value=f'=IF(COUNTA(\'{sheet1_name}\'!C5:C{last_s1_row})=0,0,B21/COUNTA(\'{sheet1_name}\'!C5:C{last_s1_row}))').number_format = "0.0%"
+    ws3.cell(row=21, column=4, value="S(3~4점)·A(2점) 등급 중 7ATR/8% 이내 조건부 진입 대상")
+    ws3.cell(row=21, column=5, value=a_enter_txt)
+    set_cached(cache_map, ws3.title, "B21", len(a_enter))
+    set_cached(cache_map, ws3.title, "C21", (len(a_enter) / denom) if denom > 0 else 0.0)
+    style_range(ws3, 1, 21, 5, 21, font=FONT_BOLD, fill=PatternFill("solid", fgColor=GREEN_BG), border=BORDER_ALL, alignment=ALIGN_L)
+    ws3.cell(row=21, column=2).alignment = ALIGN_C
+    ws3.cell(row=21, column=3).alignment = ALIGN_C
+    ws3.row_dimensions[21].height = 24
+
+    ws3.merge_cells("A23:E23")
+    ws3["A23"] = f"3. {target_date} S&P 500 +3%↑ 섹터 군집(Theme Clustering) & 건강도 비교"
+    style_range(ws3, 1, 23, 5, 23, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    for ci, h in enumerate(["핵심 섹터", "출현 종목 수", "A·B군 수", "C군 수", f"{target_date} 포함 종목 & 성격 요약"], start=1):
+        ws3.cell(row=24, column=ci, value=h)
+    style_range(ws3, 1, 24, 5, 24, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    for idx, (sec_name, st_list) in enumerate(top_secs[:5], start=25):
+        sec_stocks = [x["code"] for x in st_list]
+        tot_s = len(st_list)
+        ab_s = sum(1 for x in st_list if x["group"] in ("A군(타점대기)", "B군(신규상장관찰)"))
+        c_s = sum(1 for x in st_list if x["group"] == "C군(CC추적)")
+        ws3.cell(row=idx, column=1, value=sec_name)
+        ws3.cell(row=idx, column=2, value=f'=COUNTIF(\'{sheet1_name}\'!E5:E{last_s1_row},"{sec_name}")').number_format = '0"개"'
+        ws3.cell(row=idx, column=3, value=f'=COUNTIFS(\'{sheet1_name}\'!E5:E{last_s1_row},"{sec_name}",\'{sheet1_name}\'!P5:P{last_s1_row},"A군(타점대기)")+COUNTIFS(\'{sheet1_name}\'!E5:E{last_s1_row},"{sec_name}",\'{sheet1_name}\'!P5:P{last_s1_row},"B군(신규상장관찰)")').number_format = '0"개"'
+        ws3.cell(row=idx, column=4, value=f'=COUNTIFS(\'{sheet1_name}\'!E5:E{last_s1_row},"{sec_name}",\'{sheet1_name}\'!P5:P{last_s1_row},"C군(CC추적)")').number_format = '0"개"'
+        ws3.cell(row=idx, column=5, value=", ".join(sec_stocks))
+        set_cached(cache_map, ws3.title, f"B{idx}", tot_s)
+        set_cached(cache_map, ws3.title, f"C{idx}", ab_s)
+        set_cached(cache_map, ws3.title, f"D{idx}", c_s)
+        style_range(ws3, 1, idx, 5, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws3.cell(row=idx, column=1).font = FONT_BOLD
+        ws3.cell(row=idx, column=5).alignment = ALIGN_L
+        ws3.row_dimensions[idx].height = 24
+
+    ch1 = BarChart()
+    ch1.type = "col"; ch1.style = 10; ch1.legend = None
+    ch1.title = f"{target_date} S&P 500 +3%↑ 4분류 분포"
+    ch1.y_axis.title = "종목 수"
+    ch1.add_data(Reference(ws3, min_col=2, min_row=16, max_row=20), titles_from_data=True)
+    ch1.set_categories(Reference(ws3, min_col=1, min_row=17, max_row=20))
+    ch1.width, ch1.height = 14, 8.5
+    ws3.add_chart(ch1, "G4")
+
+    if top_secs:
+        ch2 = BarChart()
+        ch2.type = "col"; ch2.style = 11; ch2.legend = None
+        ch2.title = f"{target_date} S&P 500 +3%↑ 상위 섹터 군집"
+        ch2.y_axis.title = "종목 수"
+        max_r_sec = 24 + min(len(top_secs), 5)
+        ch2.add_data(Reference(ws3, min_col=2, min_row=24, max_row=max_r_sec), titles_from_data=True)
+        ch2.set_categories(Reference(ws3, min_col=1, min_row=25, max_row=max_r_sec))
+        ch2.width, ch2.height = 14, 8.5
+        ws3.add_chart(ch2, "G19")
+
+    for i, w in enumerate([26, 26, 12, 34, 52], start=1):
+        ws3.column_dimensions[get_column_letter(i)].width = w
+    ws3.freeze_panes = "A3"
+
+    # --- Sheet 4: 4_실전_체크리스트 (27개 항목 100% 동일) ---
+    ws4 = wb.create_sheet("4_실전_체크리스트")
+    ws4.merge_cells("A1:G1")
+    ws4["A1"] = f"추세추종 v3 — 5대 실전 체크리스트 & 규율 점검표 (4_실전_체크리스트 · {target_date} · S&P 500)"
+    style_range(ws4, 1, 1, 7, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws4.row_dimensions[1].height = 30
+
+    ws4.merge_cells("A2:G2")
+    ws4["A2"] = "사용법: 각 시점(매수 직전 / 매일 장마감 / 매주 금요일 / 주말 / 월말)에 [E열 점검 상태] 드롭다운을 '완료'로 변경하면 상단 완료율과 통과 판정이 자동 갱신됩니다."
+    style_range(ws4, 1, 2, 7, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+
+    ws4.merge_cells("A4:G4")
+    ws4["A4"] = "1. 체크리스트별 실행 완료 현황 (자동 집계)"
+    style_range(ws4, 1, 4, 7, 4, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    for ci, h in enumerate(["체크리스트 구분", "실행 주기", "대상 항목", "완료 항목", "완료율", "실행 판정", "핵심 목적"], start=1):
+        ws4.cell(row=5, column=ci, value=h)
+    style_range(ws4, 1, 5, 7, 5, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    b_cnt = sum(1 for x in stocks if x["group"] == "B군(신규상장관찰)")
+    c_cnt = sum(1 for x in stocks if x["group"] == "C군(CC추적)")
+    drop_cnt = sum(1 for x in stocks if x["group"] == "탈락")
+
+    chk_items = [
+        ("① 매수 직전 30초 최종 관문", "1-1", "5단계 포스처 및 피드백 신호등 확인 (시트 0 · 3)", "Step 1(RED/RS추적전용)면 진입 전면 중단, Step 2(YELLOW)면 0.5R 파일럿·수축/눌림만 허용", "미완료", "", ""),
+        ("① 매수 직전 30초 최종 관문", "1-2", "초기 손절 폭 8% 이내 & 50일선 ATR 이격(7배 이하) 검증", "손절폭 8% 초과 또는 50일선 이격 7ATR 초과 과열 종목 추격 금지 (5ATR 이하 적정)", "미완료", "", ""),
+        ("① 매수 직전 30초 최종 관문", "1-3", "4대 선별지표(ADR%·U/D·RSNH) & Open Heat 5% 이하 확인", "지표 점수 3점↑(S) 또는 2점↑(A), 25% 비중 상한 이내 수량 및 계좌 Open Heat 5%↓ 확인", "미완료", "", ""),
+        ("① 매수 직전 30초 최종 관문", "1-4", "실적발표(Earnings) 10거래일 이내 여부 및 호재 반응 확인", "2주 내 실적발표/FOMC 등 대형 갭 이벤트 부재, 호재에 매도되는 환경이면 진입 보류", "미완료", "", ""),
+        ("① 매수 직전 30초 최종 관문", "1-5", "초기 손절가 고정 기록 & 자동 스탑 주문 세팅 (종목 애착 금지)", "확신은 종목이 아닌 손절선에 둔다: 체결 즉시 매매일지 [I열] 기록 및 손절 스탑 주문 등록", "미완료", "", ""),
+        ("② 매일 장마감 후 5분 S&P500 +3%↑", "2-1", "주가 $10 미만 · 거래대금 $20M 미만 제외", f"1분 탈락 컷: {target_date} S&P 500 +3%↑ 탈락 총 {drop_cnt}종목 필터링 완료", "완료", target_date, ""),
+        ("② 매일 장마감 후 5분 S&P500 +3%↑", "2-2", "Finviz S&P 500 Map +3%↑ 전 종목 수집 & 신규상장 B군 분리", f"총 {len(stocks)}종목 수집 완료 · 신규상장 B군 {b_cnt}종목 분리", "완료", target_date, ""),
+        ("② 매일 장마감 후 5분 S&P500 +3%↑", "2-3", "긴 윗꼬리(DCR 40% 미만) 및 단발성 급등주 탈락", f"{target_date} S&P 500 DCR 40% 컷 자동 적용 완료", "완료", target_date, ""),
+        ("② 매일 장마감 후 5분 S&P500 +3%↑", "2-4", "52주 신고가 대비 -25% 이내 & 정배열(50>150) 확인", f"2분 분류: {target_date} S&P 500 A군 {a_cnt}종목 확정", "완료", target_date, ""),
+        ("② 매일 장마감 후 5분 S&P500 +3%↑", "2-5", "동일 섹터 군집 & 섹터 건강도(50일/150일선 상회 비율) 체크", f"2분 분류: 상위 섹터({top_sec_names}) 군집 점검 완료", "완료", target_date, ""),
+        ("② 매일 장마감 후 5분 S&P500 +3%↑", "2-6", "C군 성격 변화(CC) 1단계 대량 거래($50M↑) 확인", f"2분 분류: C군 {c_cnt}종목 추적 리스트 분류 완료", "완료", target_date, ""),
+        ("② 매일 장마감 후 5분 S&P500 +3%↑", "2-7", "A군 후보 4대 선별지표(20일ADR·50일U/D·RSNH·ATR) 확정", f"{target_date} A군 {a_cnt}종목 50거래일 실측 산출 & 개별 4시트 파일 생성 완료", "완료", target_date, ""),
+        ("② 매일 장마감 후 5분 S&P500 +3%↑", "2-8", "트레이딩뷰 2개 워치리스트(A_타점대기 / C_CC추적) 정리 및 알림", "A군 진입 후보 돌파/눌림 가격 알림 및 C군 관찰 리스트 정리", "미완료", "", ""),
+        ("③ 매주 금요일 15분 주봉 점검", "3-1", "20일선/50일선 주봉 종가 이탈 & 스트레스 테스트 점검", "미국장 금요일 마감 15~30분 전 확정 캔들 및 갭하락 복원력 판정", "미완료", "", ""),
+        ("③ 매주 금요일 15분 주봉 점검", "3-2", "이탈 강도별 2단계 청산 실행", "기준선 하회 2~3%↑ + 대량 거래 → 전량 청산 / 1~2% + 저거래량 → 50% 매도 후 저점 스탑", "미완료", "", ""),
+        ("③ 매주 금요일 15분 주봉 점검", "3-3", "클라이맥스 탑(7~8ATR+) · 킬 캔들/기대치 파괴 대응", "과열 시 1/3~1/2 강세 분할 익절 / 부정적 기대치 파괴 시 즉시 현금 확보", "미완료", "", ""),
+        ("③ 매주 금요일 15분 주봉 점검", "3-4", "수익 포지션 프리롤(Free Roll) 트레일링 스탑 상향", "+1R 이상 수익 종목은 매매일지 [O열]을 본절·직전 주봉 저점으로 올려 Open Heat $0 전환", "미완료", "", ""),
+        ("③ 매주 금요일 15분 주봉 점검", "3-5", "대시보드 총 계좌 평가액 갱신 & 다음 주 포스처(Step 1~5) 확정", "시트 3 [B5] 및 시트 0 스트레스 테스트 업데이트 후 다음 주 노출도 한도 확정", "미완료", "", ""),
+        ("④ 매주 주말 30분 스크리닝·승격", "4-1", "랠리 품질 9대 체크리스트 채점 & 섹터 건강도 갱신 (시트 0)", "신고가>신저가, 오버나잇 갭 1%↓, 3:1 브레드스 스러스트, 섹터별 50일/150일선 비율 갱신", "미완료", "", ""),
+        ("④ 매주 주말 30분 스크리닝·승격", "4-2", "주봉 3대 패턴 + 4대 선별지표(ADR%·RSNH·U/D·ATR) 스캔", "트레이딩뷰 파인 스크리너 v2로 IW, 3WT, 20일/50일선 재시험 중 4대 지표 우수 종목 추출", "미완료", "", ""),
+        ("④ 매주 주말 30분 스크리닝·승격", "4-3", "C_CC추적 폴더 승격 심사 (주봉 저점 높이기 확인)", "대량 거래 반등 후 주봉 저점 높이기(Higher Low) + 첫 20일·50일선 지지 확인 종목만 A군 승격", "미완료", "", ""),
+        ("④ 매주 주말 30분 스크리닝·승격", "4-4", "A_타점대기 관심종목 가지치기 (최대 5~7종목 유지)", "2주 이상 타점이 안 나오거나 추세·수축 구조가 깨진 종목 과감히 삭제해 집중력 유지", "미완료", "", ""),
+        ("④ 매주 주말 30분 스크리닝·승격", "4-5", "월요일 Focus List 3~5종목 압축 및 조건부 알림 등록", "건강(Green) 섹터 내 최우선 S등급 위주로 피봇가·지지선 조건부 알림 등록", "미완료", "", ""),
+        ("⑤ 매월 말 20분 복기·규율 감사", "5-1", "진입 패턴별 승률 및 누적 R배수 성적표 점검", "IW, 3WT, 재시험, CC승격, 피라미딩 중 마이너스 R 패턴 원인 분석 및 보완", "미완료", "", ""),
+        ("⑤ 매월 말 20분 복기·규율 감사", "5-2", "원칙 손절(Good Loss) vs 규율 위반 손절(Bad Loss) 집계", "추격 매수, 8%/7ATR 초과, 실적 직전 진입, 손절 미준수 손실 비중 분리 점검", "미완료", "", ""),
+        ("⑤ 매월 말 20분 복기·규율 감사", "5-3", "대박 수익(+3R 이상) 직후 거래 자만심 감사", "큰 수익 직후 3건의 거래에서 허용 리스크(1R)를 초과해 비중을 키우지 않았는지 검증", "미완료", "", ""),
+        ("⑤ 매월 말 20분 복기·규율 감사", "5-4", "2아웃(Two-Strikes) 휩소 종목 4~6주 격리 확인", "같은 종목에서 재진입 손절이 2회 연속 발생한 종목을 관심종목에서 완전 제외해 복수 매매 차단", "미완료", "", ""),
+    ]
+
+    chk_summary = [
+        ("① 매수 직전 30초 최종 관문", "매수 실행 직전", 5, "포스처·4대지표·8%/7ATR·실적일정 및 Open Heat 5% 방어"),
+        ("② 매일 장마감 후 5분 S&P500 +3%↑", "미장 마감 30분 후", 8, "S&P 500 +3%↑ 전 종목 중 탈락 컷 & A/B/C 4분류 · S등급 분류"),
+        ("③ 매주 금요일 15분 주봉 점검", "금요일 마감 15분전", 5, "스트레스 테스트·20일/50일선 종가 이탈 실행 및 스탑 상향"),
+        ("④ 매주 주말 30분 스크리닝·승격", "토/일요일 주말", 5, "랠리 품질 9대 채점·섹터 건강도·주봉 패턴 & C군 승격"),
+        ("⑤ 매월 말 20분 복기·규율 감사", "매월 마지막 주말", 4, "패턴별 R배수, 대박 후 자만심·약세장 과매매·2아웃 교정"),
+    ]
+    for idx, (grp, cyc, cnt, purp) in enumerate(chk_summary, start=6):
+        done_c = sum(1 for x in chk_items if x[0] == grp and x[4] == "완료")
+        pct_c = done_c / cnt
+        ws4.cell(row=idx, column=1, value=grp)
+        ws4.cell(row=idx, column=2, value=cyc)
+        ws4.cell(row=idx, column=3, value=cnt).number_format = '0"개"'
+        ws4.cell(row=idx, column=4, value=f'=COUNTIFS(A14:A40,A{idx},E14:E40,"완료")').number_format = '0"개"'
+        ws4.cell(row=idx, column=5, value=f"=D{idx}/C{idx}").number_format = "0.0%"
+        ws4.cell(row=idx, column=6, value=f'=IF(E{idx}=1,"완료(통과)","진행중")')
+        ws4.cell(row=idx, column=7, value=purp)
+        set_cached(cache_map, ws4.title, f"D{idx}", done_c)
+        set_cached(cache_map, ws4.title, f"E{idx}", pct_c)
+        set_cached(cache_map, ws4.title, f"F{idx}", "완료(통과)" if pct_c == 1 else "진행중")
+        style_range(ws4, 1, idx, 7, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws4.cell(row=idx, column=1).alignment = ALIGN_L
+        ws4.cell(row=idx, column=1).font = FONT_BOLD
+        ws4.cell(row=idx, column=7).alignment = ALIGN_L
+        ws4.row_dimensions[idx].height = 22
+
+    ws4.merge_cells("A12:G12")
+    ws4["A12"] = f"2. 상세 실행 체크리스트 (v3 27개 항목 · {target_date} S&P 500 +3%↑ 기준)"
+    style_range(ws4, 1, 12, 7, 12, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    for ci, h in enumerate(["체크리스트 구분", "번호", "체크 항목 (필수 확인)", "실행 기준 및 상세 가이드", "점검 상태 (드롭다운)", "최근 점검일", "메모 / 위반 기록"], start=1):
+        ws4.cell(row=13, column=ci, value=h)
+    style_range(ws4, 1, 13, 7, 13, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    for idx, row_c in enumerate(chk_items, start=14):
+        for ci, val in enumerate(row_c, start=1):
+            ws4.cell(row=idx, column=ci, value=val)
+        style_range(ws4, 1, idx, 7, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws4.cell(row=idx, column=2).alignment = ALIGN_C
+        ws4.cell(row=idx, column=5).alignment = ALIGN_C
+        ws4.cell(row=idx, column=6).alignment = ALIGN_C
+        if row_c[4] == "완료":
+            ws4.cell(row=idx, column=5).fill = PatternFill("solid", fgColor=GREEN_BG)
+            ws4.cell(row=idx, column=5).font = Font(name="Malgun Gothic", size=9.5, bold=True, color=GREEN_TXT)
+        else:
+            ws4.cell(row=idx, column=5).fill = FILL_YELLOW
+        ws4.row_dimensions[idx].height = 24
+
+    dv_chk = DataValidation(type="list", formula1='"완료,미완료"', allow_blank=True)
+    ws4.add_data_validation(dv_chk)
+    dv_chk.add("E14:E40")
+    for i, w in enumerate([28, 8, 38, 52, 14, 12, 20], start=1):
+        ws4.column_dimensions[get_column_letter(i)].width = w
+    ws4.freeze_panes = "A14"
+
+    run_qa_gate(wb, target_date, is_individual=False)
+    out_path = f"{target_date}_SP500_추세추종_v3_완전판_스크리닝.xlsx"
+    wb.save(out_path)
+    inject_cached_values(out_path, cache_map)
+    return out_path
+
+
+# ==============================================================================
+# 5. A군 개별 종목 고정 4시트 엑셀 생성 (한국장 100% 동일 양식 + 실적발표 점검 + 50일 원장)
+# ==============================================================================
+def build_us_individual_a_workbook(st: dict, target_date: str) -> str:
+    wb = openpyxl.Workbook()
+    cache_map = {}
+
+    df_full = st["df_daily"].copy().reset_index(drop=True)
+    df50 = df_full.tail(50).copy().reset_index(drop=True)
+
+    ticker, name, mkt = st["code"], st["name"], st["market"]
+    disp_title = f"{ticker} ({name})"
+
+    ws1 = wb.active
+    ws1.title = "1_종합_스크리닝_대시보드"
+    ws2 = wb.create_sheet("2_타점시나리오_사이징")
+    ws3 = wb.create_sheet("3_주봉_3주타이트")
+    ws4 = wb.create_sheet("4_일별시세_원장")
+
+    # --- Sheet 4: 4_일별시세_원장 (최근 50거래일 · A~P 16열 고정 · 하단 50일 요약행) ---
+    ws4.merge_cells("A1:P1")
+    ws4["A1"] = f"{disp_title} · {mkt} — 최근 50거래일 일별 시세 및 핵심 지표 원장 ({df50.iloc[0]['date']} ~ {target_date})"
+    style_range(ws4, 1, 1, 16, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws4.row_dimensions[1].height = 28
+
+    ws4.merge_cells("A2:P2")
+    ws4["A2"] = "출처: Yahoo Finance 최근 50거래일 실측 데이터 (1년 데이터 기반 이동평균·ATR 선계산) | 20일선(SMA20) · 50일선(SMA50) 기준 | yyyy-mm-dd"
+    style_range(ws4, 1, 2, 16, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+    ws4.row_dimensions[2].height = 20
+
+    h4 = [
+        "일자", "시가($)", "고가($)", "저가($)", "종가($)",
+        "전일대비($)", "등락률(%)", "거래량", "거래대금($M)",
+        "20일선(SMA20)", "50일선(SMA50)", "50일선 이격(%)",
+        "True Range", "ATR(14)", "일변동폭(%)", "상승/하락구분",
+    ]
+    for ci, h in enumerate(h4, start=1):
+        ws4.cell(row=3, column=ci, value=h)
+    style_range(ws4, 1, 3, 16, 3, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    last_data_row = 3 + len(df50)
+    up_vol_sum, dn_vol_sum = 0.0, 0.0
+    iso_week_rows = {}
+
+    for i, rdata in df50.iterrows():
+        r = 4 + i
+        dt_str = str(rdata["date"])[:10]
+        dt_obj = pd.to_datetime(dt_str)
+        iso = dt_obj.isocalendar()
+        yw = f"{iso.year}-W{iso.week:02d}"
+        iso_week_rows.setdefault(yw, []).append(r)
+
+        op, hi, lo, cl, vol = (
+            us_round(rdata["open"]), us_round(rdata["high"]),
+            us_round(rdata["low"]), us_round(rdata["close"]), float(rdata["volume"]),
+        )
+        prev_c = us_round(df50.iloc[i - 1]["close"]) if i > 0 else op
+        diff = round(cl - prev_c, 2)
+        chg = (diff / prev_c) if prev_c > 0 else 0.0
+        tv_m = (cl * vol) / 1e6
+        sma20_v = us_round(rdata["sma20"]) if pd.notna(rdata["sma20"]) else cl
+        sma50_v = us_round(rdata["sma50"]) if pd.notna(rdata["sma50"]) else cl
+        disp50 = (cl - sma50_v) / sma50_v if sma50_v > 0 else 0.0
+        tr_v = us_round(rdata["tr"]) if pd.notna(rdata["tr"]) else round(hi - lo, 2)
+        atr14_v = us_round(rdata["atr14"]) if pd.notna(rdata["atr14"]) else tr_v
+        day_rng = ((hi - lo) / lo) if lo > 0 else 0.0
+
+        if i == 0:
+            ud_lbl = "기준"
+        elif cl > prev_c:
+            ud_lbl = "UP"
+            up_vol_sum += vol
+        elif cl < prev_c:
+            ud_lbl = "DOWN"
+            dn_vol_sum += vol
+        else:
+            ud_lbl = "FLAT"
+
+        ws4.cell(row=r, column=1, value=dt_str).number_format = "@"
+        ws4.cell(row=r, column=2, value=op).number_format = FMT_USD
+        ws4.cell(row=r, column=3, value=hi).number_format = FMT_USD
+        ws4.cell(row=r, column=4, value=lo).number_format = FMT_USD
+        ws4.cell(row=r, column=5, value=cl).number_format = FMT_USD
+        ws4.cell(row=r, column=6, value=(0.0 if i == 0 else f"=E{r}-E{r-1}")).number_format = FMT_USD_PNL
+        ws4.cell(row=r, column=7, value=(0.0 if i == 0 else f"=IF(E{r-1}=0,0,(E{r}-E{r-1})/E{r-1})")).number_format = "+0.0%;-0.0%;0.0%"
+        ws4.cell(row=r, column=8, value=vol).number_format = "#,##0"
+        ws4.cell(row=r, column=9, value=f"=(E{r}*H{r})/1000000").number_format = "$#,##0.0"
+        ws4.cell(row=r, column=10, value=sma20_v).number_format = FMT_USD
+        ws4.cell(row=r, column=11, value=sma50_v).number_format = FMT_USD
+        ws4.cell(row=r, column=12, value=f"=IF(K{r}=0,0,(E{r}-K{r})/K{r})").number_format = "+0.0%;-0.0%;0.0%"
+        ws4.cell(row=r, column=13, value=tr_v).number_format = FMT_USD
+        ws4.cell(row=r, column=14, value=atr14_v).number_format = FMT_USD
+        ws4.cell(row=r, column=15, value=f"=IF(D{r}=0,0,(C{r}-D{r})/D{r})").number_format = "0.0%"
+        ws4.cell(row=r, column=16, value=("기준" if i == 0 else f'=IF(E{r}>E{r-1},"UP",IF(E{r}<E{r-1},"DOWN","FLAT"))'))
+
+        if i > 0:
+            set_cached(cache_map, ws4.title, f"F{r}", diff)
+            set_cached(cache_map, ws4.title, f"G{r}", chg)
+            set_cached(cache_map, ws4.title, f"P{r}", ud_lbl)
+        set_cached(cache_map, ws4.title, f"I{r}", round(tv_m, 2))
+        set_cached(cache_map, ws4.title, f"L{r}", disp50)
+        set_cached(cache_map, ws4.title, f"O{r}", day_rng)
+
+        is_latest = (r == last_data_row)
+        fill_use = PatternFill("solid", fgColor=YELLOW_BG) if is_latest else (FILL_ZEBRA if r % 2 else FILL_WHITE)
+        style_range(ws4, 1, r, 16, r, font=FONT_BOLD if is_latest else FONT_DATA, fill=fill_use, border=BORDER_ALL, alignment=ALIGN_R)
+        ws4.cell(row=r, column=1).alignment = ALIGN_C
+        ws4.cell(row=r, column=16).alignment = ALIGN_C
+
+    sum_row = last_data_row + 1
+    ud_ratio_calc = round(up_vol_sum / dn_vol_sum, 2) if dn_vol_sum > 0 else (9.99 if up_vol_sum > 0 else 0.0)
+    ws4.cell(row=sum_row, column=1, value="50일 요약")
+    ws4.cell(row=sum_row, column=2, value=f"=AVERAGE(B4:B{last_data_row})").number_format = FMT_USD
+    ws4.cell(row=sum_row, column=3, value=f"=MAX(C4:C{last_data_row})").number_format = FMT_USD
+    ws4.cell(row=sum_row, column=4, value=f"=MIN(D4:D{last_data_row})").number_format = FMT_USD
+    ws4.cell(row=sum_row, column=5, value=f"=AVERAGE(E4:E{last_data_row})").number_format = FMT_USD
+    ws4.cell(row=sum_row, column=6, value=f"=E{last_data_row}-E4").number_format = FMT_USD_PNL
+    ws4.cell(row=sum_row, column=7, value=f"=IF(E4=0,0,(E{last_data_row}-E4)/E4)").number_format = "+0.0%;-0.0%;0.0%"
+    ws4.cell(row=sum_row, column=8, value=f"=AVERAGE(H4:H{last_data_row})").number_format = "#,##0"
+    ws4.cell(row=sum_row, column=9, value=f"=AVERAGE(I4:I{last_data_row})").number_format = "$#,##0.0"
+    ws4.cell(row=sum_row, column=10, value=f"=AVERAGE(J4:J{last_data_row})").number_format = FMT_USD
+    ws4.cell(row=sum_row, column=11, value=f"=AVERAGE(K4:K{last_data_row})").number_format = FMT_USD
+    ws4.cell(row=sum_row, column=12, value=f"=AVERAGE(L4:L{last_data_row})").number_format = "+0.0%;-0.0%;0.0%"
+    ws4.cell(row=sum_row, column=13, value=f"=AVERAGE(M4:M{last_data_row})").number_format = FMT_USD
+    ws4.cell(row=sum_row, column=14, value=f"=AVERAGE(N4:N{last_data_row})").number_format = FMT_USD
+    ws4.cell(row=sum_row, column=15, value="U/D 비율:")
+    ws4.cell(row=sum_row, column=16, value=f'=IFERROR(SUMIF(P4:P{last_data_row},"UP",H4:H{last_data_row})/SUMIF(P4:P{last_data_row},"DOWN",H4:H{last_data_row}),9.99)').number_format = "0.00"
+
+    set_cached(cache_map, ws4.title, f"B{sum_row}", float(df50["open"].mean()))
+    set_cached(cache_map, ws4.title, f"C{sum_row}", float(df50["high"].max()))
+    set_cached(cache_map, ws4.title, f"D{sum_row}", float(df50["low"].min()))
+    set_cached(cache_map, ws4.title, f"E{sum_row}", float(df50["close"].mean()))
+    set_cached(cache_map, ws4.title, f"F{sum_row}", float(df50.iloc[-1]["close"]) - float(df50.iloc[0]["close"]))
+    set_cached(cache_map, ws4.title, f"G{sum_row}", (float(df50.iloc[-1]["close"]) - float(df50.iloc[0]["close"])) / max(float(df50.iloc[0]["close"]), 0.01))
+    set_cached(cache_map, ws4.title, f"H{sum_row}", float(df50["volume"].mean()))
+    set_cached(cache_map, ws4.title, f"I{sum_row}", float((df50["close"] * df50["volume"] / 1e6).mean()))
+    set_cached(cache_map, ws4.title, f"J{sum_row}", float(df50["sma20"].fillna(df50["close"]).mean()))
+    set_cached(cache_map, ws4.title, f"K{sum_row}", float(df50["sma50"].fillna(df50["close"]).mean()))
+    set_cached(cache_map, ws4.title, f"L{sum_row}", float(((df50["close"] - df50["sma50"].fillna(df50["close"])) / df50["sma50"].fillna(df50["close"])).mean()))
+    set_cached(cache_map, ws4.title, f"M{sum_row}", float(df50["tr"].fillna(0).mean()))
+    set_cached(cache_map, ws4.title, f"N{sum_row}", float(df50["atr14"].fillna(df50["tr"]).mean()))
+    set_cached(cache_map, ws4.title, f"P{sum_row}", ud_ratio_calc)
+
+    style_range(ws4, 1, sum_row, 16, sum_row, font=FONT_BOLD, fill=FILL_SEC, border=BORDER_ALL, alignment=ALIGN_C)
+    for i, w in enumerate([12, 11, 11, 11, 11, 11, 9, 13, 12, 12, 12, 12, 11, 11, 11, 12], start=1):
+        ws4.column_dimensions[get_column_letter(i)].width = w
+    ws4.freeze_panes = "B4"
+
+    # --- Sheet 1: 1_종합_스크리닝_대시보드 ---
+    ws1.merge_cells("A1:F1")
+    ws1["A1"] = f"{disp_title} · {mkt} — 추세추종 v3 종합 스크리닝 대시보드 ({target_date} 마감)"
+    style_range(ws1, 1, 1, 6, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws1.row_dimensions[1].height = 28
+
+    ws1.merge_cells("A2:F2")
+    ws1["A2"] = f"기준일: {target_date} | 출처: Finviz S&P 500 Map · Yahoo Finance({ticker}) | 50거래일 실측 자동 채점 (20일선/50일선 기준)"
+    style_range(ws1, 1, 2, 6, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+    ws1.row_dimensions[2].height = 20
+
+    ws1.merge_cells("A4:F4")
+    ws1["A4"] = f"1. 기본 프로필 · {target_date} 마감 시세 & 5분 S&P 500 필터 판정"
+    style_range(ws1, 1, 4, 6, 4, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+
+    sma20_gap = ((st["close"] - st["sma20"]) / st["sma20"] * 100) if st["sma20"] > 0 else 0.0
+    sma50_gap = ((st["close"] - st["sma50"]) / st["sma50"] * 100) if st["sma50"] > 0 else 0.0
+    profile_rows = [
+        ("티커 / 종목명 / 시장", f"{ticker} · {mkt}", f"종목명: {name} | 섹터: {st['sector']}"),
+        (f"{target_date} 종가 (등락률)", f"${st['close']:,.2f}", f"전일 대비 {st['chg_pct']*100:+.2f}% (고가 ${st['high']:,.2f} / 저가 ${st['low']:,.2f})"),
+        ("당일 거래대금 / DCR", f"${st['tv_m']:,.1f}M", f"당일 종가위치(DCR) {st['dcr']*100:.1f}% ($20M·40% 1차 컷 통과 · 50일 평균 대비 거래량 {st['vol_ratio']:.1f}배)"),
+        ("52주 최고가 대비 위치", f"{st['dd_from_52h']*100:.2f}%", f"52주 최고가 ${st['high52']:,.2f} · 52주 최저가 ${st['low52']:,.2f} → -25% 이내 통과"),
+        ("20일선 / 50일선 정배열", f"20일선 ${st['sma20']:,.2f}", f"현재가 20일선 대비 {sma20_gap:+.1f}% (50일선 ${st['sma50']:,.2f} > 150일선 ${st['sma150']:,.2f} 스테이지 2 정배열)"),
+        ("매집 강도 & 1차 목표가", f"1차목표 ${st['target_7atr']:,.2f}", f"50일 U/D 거래량비 {ud_ratio_calc:.2f} (상승 {int(up_vol_sum):,}주 / 하락 {int(dn_vol_sum):,}주) · 클라이맥스 7ATR ${st['target_7atr']:,.2f}"),
+        ("★ 5분 필터 자동 분류", st["group"], f"52주 고점 대비 {st['dd_from_52h']*100:.1f}% + 거래대금 ${st['tv_m']:,.1f}M + DCR {st['dcr']*100:.1f}% → {st['group']} ({st['pattern']}) 편입"),
+    ]
+    for idx, (lbl, val, detail) in enumerate(profile_rows, start=5):
+        ws1[f"A{idx}"] = lbl
+        ws1.merge_cells(f"B{idx}:C{idx}"); ws1[f"B{idx}"] = val
+        ws1.merge_cells(f"D{idx}:F{idx}"); ws1[f"D{idx}"] = detail
+        style_range(ws1, 1, idx, 6, idx, font=FONT_BOLD if idx == 11 else FONT_DATA, fill=PatternFill("solid", fgColor=GREEN_BG) if idx == 11 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws1[f"A{idx}"].font = FONT_BOLD
+        if idx != 11:
+            ws1[f"A{idx}"].fill = FILL_SEC
+        ws1[f"B{idx}"].alignment = ALIGN_C
+        ws1[f"B{idx}"].font = FONT_BOLD
+        ws1.row_dimensions[idx].height = 23
+
+    ws1.merge_cells("A13:F13")
+    ws1["A13"] = "2. 추세추종 v3 — 4대 핵심 선별지표 자동 채점 (50거래일 실측)"
+    style_range(ws1, 1, 13, 6, 13, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    for ci, h in enumerate(["선별지표 항목", "실측/입력 수치", "통과 기준", "점수", "판정 상태", "세부 해석"], start=1):
+        ws1.cell(row=14, column=ci, value=h)
+    style_range(ws1, 1, 14, 6, 14, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    s_adr = 1 if (0.035 <= st["adr20"] <= 0.08) else 0
+    s_ud = 1 if ud_ratio_calc >= 1.2 else 0
+    s_rs = 1 if st["rsnh"] == "Y" else 0
+    s_atr = 1 if st["atr_ext"] <= 5.0 else 0
+    tot_sc = s_adr + s_ud + s_rs + s_atr
+    grade_lbl = "추격금지(과열)" if st["atr_ext"] > 7 else ("S등급(최우선 진입대기)" if tot_sc >= 3 else ("A등급(선별 진입)" if tot_sc == 2 else "보류(지표미달)"))
+
+    ind_rows = [
+        ("① ADR% (20일 탄력)", st["adr20"], "0.00%", "3.5% ~ 8.0%", "=IF(AND(B15>=0.035,B15<=0.08),1,0)", '=IF(D15=1,"적정(통과)","변동성주의")', f"20일 실측 {st['adr20']*100:.2f}% (10일 {st['adr10']*100:.2f}%) — 8% 손절 한도 대비 변동성 점검", None, s_adr, "적정(통과)" if s_adr else "변동성주의"),
+        ("② 50일 U/D 거래량비 (실측)", f"='4_일별시세_원장'!P{sum_row}", "0.00", "1.20 이상", "=IF(B16>=1.2,1,0)", '=IF(D16=1,"강력매집(통과)","주의")', f"50거래일 실측 {ud_ratio_calc:.2f} (상승 {int(up_vol_sum):,}주 / 하락 {int(dn_vol_sum):,}주)", ud_ratio_calc, s_ud, "강력매집(통과)" if s_ud else "주의"),
+        ("③ RSNH (26주 RS 신고가)", st["rsnh"], "@", "26주 신고가(Y)", '=IF(B17="Y",1,0)', '=IF(D17=1,"RSNH(통과)","미달")', f"S&P 500(^GSPC) 대비 26주 상대강도 신고가 여부 ({st['rsnh']})", None, s_rs, "RSNH(통과)" if s_rs else "미달"),
+        ("④ 50일선 ATR 이격도", st["atr_ext"], '0.00" ATR"', "5.0배↓ (7배 차단)", "=IF(B18<=5,1,0)", '=IF(B18>7,"과열(차단)",IF(B18<=5,"적정(통과)","주의(5~7ATR)"))', f"50일 SMA(${st['sma50']:,.2f}) & ATR14(${st['atr14']:,.2f}) 기준 → {st['atr_ext']:.2f}ATR (1차 목표 7ATR ${st['target_7atr']:,.2f})", None, s_atr, "과열(차단)" if st["atr_ext"] > 7 else ("적정(통과)" if s_atr else "주의(5~7ATR)")),
+    ]
+    for idx, (nm, val, nfmt, std, f_sc, f_st, desc, c_val, c_sc, c_st) in enumerate(ind_rows, start=15):
+        ws1.cell(row=idx, column=1, value=nm)
+        ws1.cell(row=idx, column=2, value=val).number_format = nfmt
+        ws1.cell(row=idx, column=3, value=std)
+        ws1.cell(row=idx, column=4, value=f_sc).number_format = '0"점"'
+        ws1.cell(row=idx, column=5, value=f_st)
+        ws1.cell(row=idx, column=6, value=desc)
+        if c_val is not None:
+            set_cached(cache_map, ws1.title, f"B{idx}", c_val)
+        set_cached(cache_map, ws1.title, f"D{idx}", c_sc)
+        set_cached(cache_map, ws1.title, f"E{idx}", c_st)
+        style_range(ws1, 1, idx, 6, idx, font=FONT_DATA, fill=FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws1.cell(row=idx, column=1).alignment = ALIGN_L
+        ws1.cell(row=idx, column=6).alignment = ALIGN_L
+        ws1.row_dimensions[idx].height = 23
+
+    pullback_ent = us_round(st["close"] * 0.96)
+    pullback_sl = us_round(pullback_ent * 0.925)
+    ws1["A19"] = "★ 4대 지표 합산 / 최종 판정"
+    ws1["B19"] = '=SUM(D15:D18)&" / 4점"'
+    ws1["C19"] = "3점↑ S / 2점 A"
+    ws1.merge_cells("D19:E19")
+    ws1["D19"] = '=IF(B18>7,"추격금지(과열)",IF(SUM(D15:D18)>=3,"S등급(최우선 진입대기)",IF(SUM(D15:D18)=2,"A등급(선별 진입)","보류(지표미달)")))'
+    ws1["F19"] = f"시트 2 시나리오 ②(${st['entry_p']:,.2f} 돌파)·③(${pullback_ent:,.2f} 눌림) 조건부 공략"
+    set_cached(cache_map, ws1.title, "B19", f"{tot_sc} / 4점")
+    set_cached(cache_map, ws1.title, "D19", grade_lbl)
+    style_range(ws1, 1, 19, 6, 19, font=FONT_BOLD, fill=PatternFill("solid", fgColor=GREEN_BG), border=BORDER_ALL, alignment=ALIGN_C)
+    ws1["F19"].alignment = ALIGN_L
+
+    ws1.merge_cells("A20:B20"); ws1["A20"] = "▶ 50일선(SMA50) 기준선 실측"
+    ws1["C20"] = st["sma50"]; ws1["C20"].number_format = FMT_USD
+    ws1.merge_cells("D20:F20"); ws1["D20"] = f"현재가 대비 50일 SMA 이격: {sma50_gap:+.1f}% (1차 분할익절 7ATR: ${st['target_7atr']:,.2f} / 8ATR: ${st['target_8atr']:,.2f})"
+    style_range(ws1, 1, 20, 6, 20, font=FONT_BOLD, fill=FILL_SEC, border=BORDER_ALL, alignment=ALIGN_L)
+    ws1["C20"].alignment = ALIGN_C; ws1["C20"].fill = FILL_YELLOW
+
+    # 구역 3: 미국장 실적발표(10거래일 이내) & 변동성·과열 리스크 점검
+    ws1.merge_cells("A22:F22")
+    ws1["A22"] = "3. 미국장 실적발표(Earnings) & 변동성·과열 리스크 점검"
+    style_range(ws1, 1, 22, 6, 22, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    for ci, h in enumerate(["점검 항목", "상태/기준", "확인 시점", "리스크 등급", "판정", "대응 메모"], start=1):
+        ws1.cell(row=23, column=ci, value=h)
+    style_range(ws1, 1, 23, 6, 23, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    earn = st.get("earnings") or fetch_earnings_risk(st["yf_ticker"], target_date)
+    risk_rows = [
+        ("실적발표(Earnings) 10거래일 이내", earn["status"], target_date, earn["risk_lvl"], earn["judge"], earn["memo"]),
+        ("일중 변동성 (ADR20)", f"ADR20 {st['adr20']*100:.1f}%", "최근 20거래일", "중~상" if st["adr20"] > 0.08 else "낮음", "주의" if st["adr20"] > 0.08 else "통과", "8% 초과 고변동 종목은 Step 2 0.5R 파일럿 제한 및 8% 손절 엄수"),
+        ("50일선 ATR 이격 (과열 7ATR)", f"{st['atr_ext']:.2f} ATR", target_date, "상" if st["atr_ext"] > 7 else ("중" if st["atr_ext"] > 5 else "낮음"), "차단" if st["atr_ext"] > 7 else ("주의" if st["atr_ext"] > 5 else "통과"), "5ATR 이하 적정, 5~7ATR 경계(수축/눌림 대기), 7ATR 초과 추격 금지"),
+        ("★ 리스크 종합 판정", f"섹터: {st['sector']}", "진입 전 최종확인", "주의" if (earn["within_10d"] or st["adr20"] > 0.08 or st["atr_ext"] > 5) else "양호", "추격금지" if st["atr_ext"] > 7 else ("실적주의" if earn["within_10d"] else "조건부 통과"), "추격 매수 금지 · 시트 2 조건부 돌파/눌림 타점 충족 시에만 0.5R 진입"),
+    ]
+    for idx, r_vals in enumerate(risk_rows, start=24):
+        for ci, v in enumerate(r_vals, start=1):
+            ws1.cell(row=idx, column=ci, value=v)
+        style_range(ws1, 1, idx, 6, idx, font=FONT_BOLD if idx == 27 else FONT_DATA, fill=PatternFill("solid", fgColor=YELLOW_BG) if idx == 27 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws1.cell(row=idx, column=1).alignment = ALIGN_L
+        ws1.cell(row=idx, column=6).alignment = ALIGN_L
+        ws1.row_dimensions[idx].height = 23
+
+    lc = LineChart()
+    lc.title = f"{ticker} 50거래일 종가 vs 20일선(SMA20)"
+    lc.y_axis.title = "주가($)"
+    lc.add_data(Reference(ws4, min_col=5, min_row=3, max_row=last_data_row), titles_from_data=True)
+    lc.add_data(Reference(ws4, min_col=10, min_row=3, max_row=last_data_row), titles_from_data=True)
+    lc.set_categories(Reference(ws4, min_col=1, min_row=4, max_row=last_data_row))
+    lc.width, lc.height = 21, 8
+    ws1.add_chart(lc, "A29")
+
+    vc = BarChart()
+    vc.title = f"{ticker} 50거래일 일별 거래량"
+    vc.legend = None
+    vc.add_data(Reference(ws4, min_col=8, min_row=3, max_row=last_data_row), titles_from_data=True)
+    vc.set_categories(Reference(ws4, min_col=1, min_row=4, max_row=last_data_row))
+    vc.width, vc.height = 21, 8
+    ws1.add_chart(vc, "A45")
+    for i, w in enumerate([27, 18, 15, 14, 18, 48], start=1):
+        ws1.column_dimensions[get_column_letter(i)].width = w
+
+    # --- Sheet 2: 2_타점시나리오_사이징 ---
+    ws2.merge_cells("A1:M1")
+    ws2["A1"] = f"{disp_title} 조건부 진입 타점 · 1% / 0.5R 사이징 · 피라미딩 & 30초 최종 관문 ({target_date})"
+    style_range(ws2, 1, 1, 13, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws2.row_dimensions[1].height = 28
+
+    ws2.merge_cells("A2:M2")
+    ws2["A2"] = "사용법: 노란색 입력 셀(B5~B8)에 본인 미국 계좌 총액(USD)과 포스처 리스크를 입력하면 모든 시나리오의 권장 수량(25% 비중 상한 포함), 투입 금액, +1R/+2R/+3R 목표가가 자동 갱신됩니다."
+    style_range(ws2, 1, 2, 13, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+    ws2.row_dimensions[2].height = 20
+
+    ws2.merge_cells("A4:F4"); ws2["A4"] = "1. 계좌 & 리스크 파라미터 설정 (노란색 셀 수정 가능)"
+    style_range(ws2, 1, 4, 6, 4, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    ws2.merge_cells("H4:M4"); ws2["H4"] = f"참고: 현재 포스처(Step 2) 및 {ticker} (ADR {st['adr20']*100:.1f}%) 사이징 가이드"
+    style_range(ws2, 8, 4, 13, 4, font=FONT_SEC, fill=PatternFill("solid", fgColor=BLUE_BG), alignment=ALIGN_L)
+
+    risk_amt_usd = ACCOUNT_EQUITY * DEFAULT_RISK_PCT
+    p_left = [
+        ("총 계좌 평가액 (USD)", ACCOUNT_EQUITY, FMT_USD_INT, "본인 미국 주식 계좌 총 평가액(달러) 입력", True, None),
+        ("적용 허용 리스크 (%)", DEFAULT_RISK_PCT, "0.00%", f"Step 2(테스트) 0.50% (=${ACCOUNT_EQUITY*0.005:,.0f}) / Step 3~5 정상 1.00% (=${ACCOUNT_EQUITY*0.01:,.0f})", True, None),
+        ("1회 허용 손실금 (자동)", "=B5*B6", FMT_USD, "손절선 도달 시 계좌에서 잃는 최대 손실액", False, risk_amt_usd),
+        ("단일 종목 최대 비중 상한", MAX_POS_WEIGHT, "0.0%", "추세추종 v3 규칙: 25% 비중 상한 자동 적용", True, None),
+    ]
+    p_right = [
+        ("현재 권장 리스크", f"{DEFAULT_RISK_PCT*100:.2f}% (0.5R 파일럿)", f"Step 2(테스트) ${risk_amt_usd:,.0f} 파일럿 적합 · {st['sector']} 섹터"),
+        ("즉시 추격 금지", f"{target_date} 종가 ${st['close']:,.2f}", f"50일선 이격 {st['atr_ext']:.2f}ATR · 1차 목표(7ATR) ${st['target_7atr']:,.2f} / 8ATR ${st['target_8atr']:,.2f}"),
+        ("20일/50일선 지지", f"20일 ${st['sma20']:,.2f} / 50일 ${st['sma50']:,.2f}", "당일 저가 손절 8% 초과 시 추격 금지 → 돌파/눌림 시나리오 ②·③ 대기"),
+        ("실적발표 일정", earn["status"], f"ADR20 {st['adr20']*100:.1f}% · 실적 10거래일 이내 진입 회피 원칙 준수"),
+    ]
+    for i in range(4):
+        r = 5 + i
+        lbl, val, nfmt, desc, is_inp, c_v = p_left[i]
+        ws2[f"A{r}"] = lbl
+        ws2[f"B{r}"] = val; ws2[f"B{r}"].number_format = nfmt
+        if c_v is not None:
+            set_cached(cache_map, ws2.title, f"B{r}", c_v)
+        ws2.merge_cells(f"C{r}:F{r}"); ws2[f"C{r}"] = desc
+        style_range(ws2, 1, r, 6, r, font=FONT_DATA, fill=FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws2[f"A{r}"].font = FONT_BOLD; ws2[f"B{r}"].alignment = ALIGN_R; ws2[f"B{r}"].font = FONT_BOLD
+        if is_inp:
+            ws2[f"B{r}"].fill = FILL_YELLOW
+
+        rk, rv, rd = p_right[i]
+        ws2[f"H{r}"] = rk
+        ws2.merge_cells(f"I{r}:J{r}"); ws2[f"I{r}"] = rv
+        ws2.merge_cells(f"K{r}:M{r}"); ws2[f"K{r}"] = rd
+        style_range(ws2, 8, r, 13, r, font=FONT_DATA, fill=FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws2[f"H{r}"].font = FONT_BOLD; ws2[f"H{r}"].fill = FILL_SEC
+        ws2[f"I{r}"].alignment = ALIGN_C; ws2[f"I{r}"].font = FONT_BOLD
+        ws2.row_dimensions[r].height = 23
+
+    ws2.merge_cells("A10:M10")
+    ws2["A10"] = f"2. {disp_title} 조건부 진입 타점 시나리오 & 자동 사이징 비교표"
+    style_range(ws2, 1, 10, 13, 10, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+
+    h2 = [
+        "시나리오 구분", "진입가($)", "초기 손절가\n($)", "손절폭(%)\n(8% 한도)", "8% 판정\n(자동)",
+        "권장 수량\n(주·25%상한)", "예상 투입금\n($)", "계좌 비중\n(%)", "1R 손실금\n($)",
+        "+1R 본절가\n($)", "+2R 목표가\n($)", "+3R 목표가\n($)", "적정 조건 및 전술 메모",
+    ]
+    for ci, h in enumerate(h2, start=1):
+        ws2.cell(row=11, column=ci, value=h)
+    style_range(ws2, 1, 11, 13, 11, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+    ws2.row_dimensions[11].height = 28
+
+    close_sl = us_round(st["close"] * 0.925)
+    scenarios = [
+        ("① 당일 종가 추격 + 당일 저가 손절", st["close"], st["low"], f"당일 저가(${st['low']:,.2f}) 손절 시 8% 한도 초과 여부 확인 — 추격 금지"),
+        (f"★ ② 당일 고점 돌파 ({st['pattern']})", st["entry_p"], st["stop_p"], f"당일 고가(${st['high']:,.2f}) 수축 후 돌파 시 · ${st['stop_p']:,.2f} 손절 (-7.5% 내)"),
+        ("★ ③ 직전 고점·단기 눌림 재시험 (S/R Flip)", pullback_ent, pullback_sl, f"장중/익일 -4% 눌림 지지 확인 시 · ${pullback_sl:,.2f} 손절 (-7.5%)"),
+        ("④ 당일 종가 가상매매 기준 (-7.5% 손절)", st["close"], close_sl, f"당일 종가(${st['close']:,.2f}) 진입 + -7.5% 손절(${close_sl:,.2f}) · 1차 목표(7ATR) ${st['target_7atr']:,.2f}"),
+    ]
+    sc_cache = []
+    for idx, (sc_nm, ep, sp, m_txt) in enumerate(scenarios, start=12):
+        sl_p = (ep - sp) / ep if ep > 0 else 0.0
+        judge = "추격금지(8%초과)" if sl_p > 0.08 else "진입가능"
+        q_rec = min(int(risk_amt_usd / max(ep - sp, 0.01)), int((ACCOUNT_EQUITY * MAX_POS_WEIGHT) / max(ep, 0.01))) if (judge == "진입가능" and ep > sp) else 0
+        amt = round(ep * q_rec, 2)
+        loss_1r = round((ep - sp) * q_rec, 2)
+        r1, r2, r3 = round(ep + (ep - sp), 2), round(ep + 2 * (ep - sp), 2), round(ep + 3 * (ep - sp), 2)
+        sc_cache.append((ep, sp, sl_p, judge, q_rec, amt, r1))
+
+        ws2.cell(row=idx, column=1, value=sc_nm)
+        ws2.cell(row=idx, column=2, value=ep).number_format = FMT_USD
+        ws2.cell(row=idx, column=3, value=sp).number_format = FMT_USD
+        ws2.cell(row=idx, column=4, value=f"=(B{idx}-C{idx})/B{idx}").number_format = "0.0%"
+        ws2.cell(row=idx, column=5, value=f'=IF(D{idx}>0.08,"추격금지(8%초과)","진입가능")')
+        ws2.cell(row=idx, column=6, value=f'=IF(AND(E{idx}="진입가능",B{idx}>C{idx}),MIN(INT($B$7/(B{idx}-C{idx})),INT(($B$5*$B$8)/B{idx})),0)').number_format = "#,##0"
+        ws2.cell(row=idx, column=7, value=f"=B{idx}*F{idx}").number_format = FMT_USD
+        ws2.cell(row=idx, column=8, value=f"=G{idx}/$B$5").number_format = "0.0%"
+        ws2.cell(row=idx, column=9, value=f"=(B{idx}-C{idx})*F{idx}").number_format = FMT_USD
+        ws2.cell(row=idx, column=10, value=f"=B{idx}+(B{idx}-C{idx})").number_format = FMT_USD
+        ws2.cell(row=idx, column=11, value=f"=B{idx}+2*(B{idx}-C{idx})").number_format = FMT_USD
+        ws2.cell(row=idx, column=12, value=f"=B{idx}+3*(B{idx}-C{idx})").number_format = FMT_USD
+        ws2.cell(row=idx, column=13, value=m_txt)
+
+        set_cached(cache_map, ws2.title, f"D{idx}", sl_p)
+        set_cached(cache_map, ws2.title, f"E{idx}", judge)
+        set_cached(cache_map, ws2.title, f"F{idx}", q_rec)
+        set_cached(cache_map, ws2.title, f"G{idx}", amt)
+        set_cached(cache_map, ws2.title, f"H{idx}", amt / ACCOUNT_EQUITY)
+        set_cached(cache_map, ws2.title, f"I{idx}", loss_1r)
+        set_cached(cache_map, ws2.title, f"J{idx}", r1)
+        set_cached(cache_map, ws2.title, f"K{idx}", r2)
+        set_cached(cache_map, ws2.title, f"L{idx}", r3)
+
+        style_range(ws2, 1, idx, 13, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_R)
+        ws2.cell(row=idx, column=1).alignment = ALIGN_L; ws2.cell(row=idx, column=1).font = FONT_BOLD
+        ws2.cell(row=idx, column=5).alignment = ALIGN_C
+        ws2.cell(row=idx, column=13).alignment = ALIGN_L
+        ws2.row_dimensions[idx].height = 24
+
+    ep2, sp2, _, _, q2, amt2, r1_2 = sc_cache[1]
+    add_ep = us_up_buffer(r1_2)
+    add_qty = min(int(risk_amt_usd / max(add_ep - ep2, 0.01)), int((ACCOUNT_EQUITY * MAX_POS_WEIGHT) / max(add_ep, 0.01))) if add_ep > ep2 else 0
+    ws2.merge_cells("A17:M17")
+    ws2["A17"] = "3. 정피라미드 분할 진입 & 프리롤(Free Roll) 전환 계획 (시나리오 ② 돌파 기준 예시)"
+    style_range(ws2, 1, 17, 13, 17, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    ws2["A18"] = "단계"; ws2.merge_cells("B18:C18"); ws2["B18"] = "트리거 조건"
+    ws2["D18"] = "진입 예정가($)"; ws2["E18"] = "손절/스탑선($)"; ws2["F18"] = "투입 비중"
+    ws2["G18"] = "매수 수량(주)"; ws2["H18"] = "투입 금액($)"
+    ws2.merge_cells("I18:M18"); ws2["I18"] = "합산 열린리스크(Open Heat) 관리"
+    style_range(ws2, 1, 18, 13, 18, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+
+    pyr_rows = [
+        ("1차 파일럿 (0.5R)", f"${ep2:,.2f} 고점 돌파 (수축 확인 후)", ep2, sp2, "100% (0.5R)", q2, amt2, f"초기 리스크 0.5%(${risk_amt_usd:,.0f}). +1R(${r1_2:,.2f}) 도달 시 스탑을 ${ep2:,.2f}(본절)으로 상향 → Open Heat $0"),
+        ("2차 불타기 (0.5R)", f"${r1_2:,.2f}(+1R) 이상 안착 후 첫 단기 눌림 돌파", add_ep, ep2, "추가 0.5R", add_qty, round(add_ep * add_qty, 2), f"1차 물량 본절 확보 상태에서 2차 추가(${add_ep:,.2f}) → 통합 스탑 상향으로 Free Roll 유지"),
+        ("분할 익절 / 청산", f"50일선 이격 7ATR(${st['target_7atr']:,.2f})~8ATR(${st['target_8atr']:,.2f}) 도달 또는 클라이맥스 탑", f"${st['target_7atr']:,.2f}(1차)", "20일선(SMA20)", "1/3~1/2 익절", "-", "-", "잔여 물량은 초강세 1군 주도주 규칙(20일선/50일선 종가 이탈 시 2단계 청산)으로 끝까지 추세 보유"),
+    ]
+    for idx, (st_nm, trig, p_in, p_st, wgt, qt, am, mgmt) in enumerate(pyr_rows, start=19):
+        ws2[f"A{idx}"] = st_nm
+        ws2.merge_cells(f"B{idx}:C{idx}"); ws2[f"B{idx}"] = trig
+        ws2[f"D{idx}"] = p_in
+        ws2[f"E{idx}"] = p_st
+        ws2[f"F{idx}"] = wgt
+        ws2[f"G{idx}"] = qt
+        ws2[f"H{idx}"] = am
+        if isinstance(p_in, (int, float)): ws2[f"D{idx}"].number_format = FMT_USD
+        if isinstance(p_st, (int, float)): ws2[f"E{idx}"].number_format = FMT_USD
+        if isinstance(qt, (int, float)): ws2[f"G{idx}"].number_format = "#,##0"
+        if isinstance(am, (int, float)): ws2[f"H{idx}"].number_format = FMT_USD
+        ws2.merge_cells(f"I{idx}:M{idx}"); ws2[f"I{idx}"] = mgmt
+        style_range(ws2, 1, idx, 13, idx, font=FONT_DATA, fill=FILL_ZEBRA if idx % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_C)
+        ws2[f"A{idx}"].font = FONT_BOLD; ws2[f"B{idx}"].alignment = ALIGN_L; ws2[f"I{idx}"].alignment = ALIGN_L
+        ws2.row_dimensions[idx].height = 24
+
+    ws2.merge_cells("A23:M23")
+    ws2["A23"] = f"4. {ticker} 매수 직전 30초 최종 관문 체크리스트 (드롭다운: 통과 / 보류 / 위반)"
+    style_range(ws2, 1, 23, 13, 23, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+    sl1_pct = sc_cache[0][2]
+    gates = [
+        ("G-1", "포스처(Step 2) & 리스크(0.5R) 확인", "통과", f"현재 시장 Step 2(테스트) → 0.5R(${risk_amt_usd:,.0f}) 소량 파일럿 비중 엄수"),
+        ("G-2", "8% 손절 한도 & 7ATR 이격 한도 검증", "위반" if (sl1_pct > 0.08 or st["atr_ext"] > 7) else "통과", f"{target_date} 종가+저가 손절 -{sl1_pct*100:.1f}% / 50일선 이격 {st['atr_ext']:.2f}ATR → 시나리오 ②·③ 대기"),
+        ("G-3", f"4대 선별지표 ({tot_sc}/4점 · U/D {ud_ratio_calc:.2f} · RSNH={st['rsnh']})", "통과" if tot_sc >= 2 else "보류", f"4대 지표 {tot_sc}/4점 ({grade_lbl}) · ADR20 {st['adr20']*100:.1f}% 변동성 고려 0.5R 준수"),
+        ("G-4", "실적발표(Earnings) 10거래일 이내 여부 확인", "위반" if earn["within_10d"] else "통과", f"차기 실적발표: {earn['status']} — {earn['memo']}"),
+        ("G-5", "Open Heat 5% 이내 & 초기 손절가 고정", "보류", "신규 진입 후 계좌 전체 Open Heat 5% 이내 확인 + 체결 즉시 자동 스탑(Stop) 주문 등록"),
+    ]
+    for idx, (gid, gnm, gst, gdesc) in enumerate(gates, start=24):
+        ws2[f"A{idx}"] = gid
+        ws2.merge_cells(f"B{idx}:D{idx}"); ws2[f"B{idx}"] = gnm
+        ws2[f"E{idx}"] = gst
+        ws2.merge_cells(f"F{idx}:M{idx}"); ws2[f"F{idx}"] = gdesc
+        style_range(ws2, 1, idx, 13, idx, font=FONT_DATA, fill=FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws2[f"A{idx}"].alignment = ALIGN_C; ws2[f"A{idx}"].font = FONT_BOLD
+        ws2[f"E{idx}"].alignment = ALIGN_C; ws2[f"E{idx}"].font = FONT_BOLD
+        ws2[f"E{idx}"].fill = PatternFill("solid", fgColor=GREEN_BG if gst == "통과" else (RED_BG if gst == "위반" else YELLOW_BG))
+        ws2.row_dimensions[idx].height = 22
+
+    dv_gate = DataValidation(type="list", formula1='"통과,보류,위반"', allow_blank=True)
+    ws2.add_data_validation(dv_gate)
+    dv_gate.add("E24:E28")
+    for i, w in enumerate([28, 12, 12, 11, 15, 13, 13, 10, 12, 12, 12, 12, 38], start=1):
+        ws2.column_dimensions[get_column_letter(i)].width = w
+
+    # --- Sheet 3: 3_주봉_3주타이트 (4번 시트 수식 연동 · 20일선 SMA20 통일) ---
+    ws3.merge_cells("A1:L1")
+    ws3["A1"] = f"{disp_title} 주봉 구조 · 20일선(SMA20)/50일선(SMA50) 추세 · 3주 타이트 분석 ({target_date} 기준)"
+    style_range(ws3, 1, 1, 12, 1, font=FONT_TITLE, fill=FILL_TITLE, alignment=ALIGN_L)
+    ws3.row_dimensions[1].height = 28
+
+    ws3.merge_cells("A2:L2")
+    ws3["A2"] = "모든 주봉 시·고·저·종·거래량·WCR·변동폭·20일선(SMA20)은 [4_일별시세_원장] 시트의 해당 주차 행 범위에서 수식으로 자동 집계됩니다."
+    style_range(ws3, 1, 2, 12, 2, font=FONT_SUB, fill=FILL_SEC, alignment=ALIGN_L)
+    ws3.row_dimensions[2].height = 20
+
+    h3 = [
+        "주차 (기간)", "일봉행범위", "주봉 시가($)", "주봉 고가($)", "주봉 저가($)", "주봉 종가($)",
+        "주간 등락률", "주봉 거래량(주)", "주봉 WCR\n(종가위치)", "주봉 변동폭\n((H-L)/H)",
+        "20일선\n(SMA20)", "추세추종 주봉 구조 해석",
+    ]
+    for ci, h in enumerate(h3, start=1):
+        ws3.cell(row=3, column=ci, value=h)
+    style_range(ws3, 1, 3, 12, 3, font=FONT_HDR, fill=FILL_HDR, border=BORDER_ALL, alignment=ALIGN_C)
+    ws3.row_dimensions[3].height = 28
+
+    recent_weeks = sorted(iso_week_rows.items())[-6:]
+    w_closes, w_vols = [], []
+    for i, (yw, r_list) in enumerate(recent_weeks):
+        r = 4 + i
+        r_start, r_end = min(r_list), max(r_list)
+        sub_df = df50.iloc[(r_start - 4):(r_end - 3)]
+        sd_mmdd = str(sub_df.iloc[0]["date"])[5:10].replace("-", "/")
+        ed_mmdd = str(sub_df.iloc[-1]["date"])[5:10].replace("-", "/")
+        w_open = us_round(sub_df.iloc[0]["open"])
+        w_high = us_round(sub_df["high"].max())
+        w_low = us_round(sub_df["low"].min())
+        w_close = us_round(sub_df.iloc[-1]["close"])
+        w_vol = float(sub_df["volume"].sum())
+        w_wcr = 1.0 if w_high == w_low else (w_close - w_low) / (w_high - w_low)
+        w_rng = (w_high - w_low) / w_high if w_high > 0 else 0.0
+        w_sma20 = us_round(sub_df.iloc[-1]["sma20"]) if pd.notna(sub_df.iloc[-1]["sma20"]) else w_close
+        w_closes.append(w_close)
+        w_vols.append(w_vol)
+        w_chg = 0.0 if i == 0 else ((w_close - w_closes[i - 1]) / w_closes[i - 1] if w_closes[i - 1] > 0 else 0.0)
+
+        if i == len(recent_weeks) - 1:
+            w_desc = f"최근 주간 {w_chg*100:+.1f}% (WCR {w_wcr*100:.1f}%, 변동폭 {w_rng*100:.1f}%) · {st['pattern']} 패턴 진행"
+        elif w_chg >= 0.08 and w_wcr >= 0.65:
+            w_desc = f"강한 주봉 양봉 돌파 ({w_chg*100:+.1f}%, WCR {w_wcr*100:.1f}%) · 추세 확장 구간"
+        elif abs(w_chg) <= 0.03 and i > 0 and w_vol < w_vols[i - 1]:
+            w_desc = f"거래량 감소 수축 소화 ({w_chg*100:+.1f}%, 거래량 전주 대비 감소)"
+        elif w_chg < 0:
+            w_desc = f"매물 소화 및 눌림 조정 ({w_chg*100:+.1f}%, WCR {w_wcr*100:.1f}%)"
+        else:
+            w_desc = f"상승 추세 유지 ({w_chg*100:+.1f}%, WCR {w_wcr*100:.1f}%)"
+
+        ws3.cell(row=r, column=1, value=f"{yw} ({sd_mmdd}~{ed_mmdd})").number_format = "@"
+        ws3.cell(row=r, column=2, value=f"4시트 {r_start}~{r_end}행")
+        ws3.cell(row=r, column=3, value=f"='4_일별시세_원장'!B{r_start}").number_format = FMT_USD
+        ws3.cell(row=r, column=4, value=f"=MAX('4_일별시세_원장'!C{r_start}:C{r_end})").number_format = FMT_USD
+        ws3.cell(row=r, column=5, value=f"=MIN('4_일별시세_원장'!D{r_start}:D{r_end})").number_format = FMT_USD
+        ws3.cell(row=r, column=6, value=f"='4_일별시세_원장'!E{r_end}").number_format = FMT_USD
+        ws3.cell(row=r, column=7, value=(0.0 if i == 0 else f"=IF(F{r-1}=0,0,(F{r}-F{r-1})/F{r-1})")).number_format = "+0.0%;-0.0%;0.0%"
+        ws3.cell(row=r, column=8, value=f"=SUM('4_일별시세_원장'!H{r_start}:H{r_end})").number_format = "#,##0"
+        ws3.cell(row=r, column=9, value=f"=IF(D{r}=E{r},1,(F{r}-E{r})/(D{r}-E{r}))").number_format = "0.0%"
+        ws3.cell(row=r, column=10, value=f"=IF(D{r}=0,0,(D{r}-E{r})/D{r})").number_format = "0.0%"
+        ws3.cell(row=r, column=11, value=f"='4_일별시세_원장'!J{r_end}").number_format = FMT_USD
+        ws3.cell(row=r, column=12, value=w_desc)
+
+        set_cached(cache_map, ws3.title, f"C{r}", w_open)
+        set_cached(cache_map, ws3.title, f"D{r}", w_high)
+        set_cached(cache_map, ws3.title, f"E{r}", w_low)
+        set_cached(cache_map, ws3.title, f"F{r}", w_close)
+        if i > 0:
+            set_cached(cache_map, ws3.title, f"G{r}", w_chg)
+        set_cached(cache_map, ws3.title, f"H{r}", w_vol)
+        set_cached(cache_map, ws3.title, f"I{r}", w_wcr)
+        set_cached(cache_map, ws3.title, f"J{r}", w_rng)
+        set_cached(cache_map, ws3.title, f"K{r}", w_sma20)
+
+        style_range(ws3, 1, r, 12, r, font=FONT_DATA, fill=FILL_ZEBRA if r % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_R)
+        ws3.cell(row=r, column=1).alignment = ALIGN_C
+        ws3.cell(row=r, column=2).alignment = ALIGN_C
+        ws3.cell(row=r, column=12).alignment = ALIGN_L
+        ws3.row_dimensions[r].height = 22
+
+    w_last_row = 3 + len(recent_weeks)
+    tight_r = w_last_row + 1
+    if len(w_closes) >= 3:
+        c3 = w_closes[-3:]
+        gap3 = (max(c3) - min(c3)) / min(c3) if min(c3) > 0 else 1.0
+        tight_str = "3WT 충족(<=1.5%) — 수축 고점 돌파 감시" if gap3 <= 0.015 else f"비충족({gap3*100:.1f}%) — 추가 수축 또는 눌림(20일/50일선) 대기"
+        ws3.cell(row=tight_r, column=1, value="최근 3주 종가 격차 (3WT)")
+        ws3.cell(row=tight_r, column=2, value=f"=IF(MIN(F{w_last_row-2}:F{w_last_row})=0,0,(MAX(F{w_last_row-2}:F{w_last_row})-MIN(F{w_last_row-2}:F{w_last_row}))/MIN(F{w_last_row-2}:F{w_last_row}))").number_format = "0.0%"
+        ws3.merge_cells(f"C{tight_r}:L{tight_r}")
+        ws3.cell(row=tight_r, column=3, value=f'=IF(B{tight_r}<=0.015,"3WT 충족(<=1.5%) — 수축 고점 돌파 감시","비충족 — 추가 수축 또는 눌림(20일/50일선) 대기")')
+        set_cached(cache_map, ws3.title, f"B{tight_r}", gap3)
+        set_cached(cache_map, ws3.title, f"C{tight_r}", tight_str)
+        style_range(ws3, 1, tight_r, 12, tight_r, font=FONT_BOLD, fill=FILL_SEC, border=BORDER_ALL, alignment=ALIGN_C)
+
+    diag_hdr_r = tight_r + 2
+    ws3.merge_cells(f"A{diag_hdr_r}:L{diag_hdr_r}")
+    ws3[f"A{diag_hdr_r}"] = f"주봉 4대 패턴 & 트레일링 스탑 핵심 진단 ({target_date} 기준)"
+    style_range(ws3, 1, diag_hdr_r, 12, diag_hdr_r, font=FONT_SEC, fill=FILL_SEC, alignment=ALIGN_L)
+
+    max_wvol = max(w_vols) if w_vols else 0
+    diag_rows = [
+        ("주봉 패턴 판정", f"{st['pattern']} · 52주 고점 대비 {st['dd_from_52h']*100:.1f}%", f"당일 종가 ${st['close']:,.2f} (DCR {st['dcr']*100:.1f}%). ${st['entry_p']:,.2f} 돌파 또는 ${pullback_ent:,.2f} 눌림 재시험 공략."),
+        ("20일/50일선 트레일링 스탑", f"20일선 ${st['sma20']:,.2f} · 50일선 ${st['sma50']:,.2f}", f"20일·50일·150일선(${st['sma150']:,.2f}) 정배열(스테이지 2). 초강세 주도주 규칙상 20일선(단기)/50일선(중기) 이탈 전까지 보유."),
+        ("주봉 거래량 건조 확인", f"최근 6주 최대 거래량 {int(max_wvol):,}주", f"50일 U/D 거래량비 {ud_ratio_calc:.2f} · 돌파 시 거래량 확장과 조정 시 거래량 수축 여부를 주봉 단위로 지속 점검."),
+        ("주봉 RS 라인 (vs S&P 500)", f"RSNH = {st['rsnh']} (^GSPC 대비)", f"S&P 500 지수 대비 26주 상대강도 신고가 {'돌파 확인(선도주)' if st['rsnh'] == 'Y' else '미도달(추가 상대강도 확인 필요)'}."),
+        ("클라이맥스 / 1차 목표 전략", f"현재 {st['atr_ext']:.2f}ATR · 1차목표 ${st['target_7atr']:,.2f}", f"50일선+7ATR(${st['target_7atr']:,.2f})~8ATR(${st['target_8atr']:,.2f}) 구간 도달 시 1/3~1/2 강세 분할 익절, 잔량 추세 보유."),
+    ]
+    for offset, (dk, dv, dm) in enumerate(diag_rows, start=1):
+        rr = diag_hdr_r + offset
+        ws3.merge_cells(f"A{rr}:B{rr}"); ws3[f"A{rr}"] = dk
+        ws3.merge_cells(f"C{rr}:E{rr}"); ws3[f"C{rr}"] = dv
+        ws3.merge_cells(f"F{rr}:L{rr}"); ws3[f"F{rr}"] = dm
+        style_range(ws3, 1, rr, 12, rr, font=FONT_DATA, fill=FILL_ZEBRA if offset % 2 else FILL_WHITE, border=BORDER_ALL, alignment=ALIGN_L)
+        ws3[f"A{rr}"].font = FONT_BOLD; ws3[f"A{rr}"].fill = FILL_SEC
+        ws3[f"C{rr}"].font = FONT_BOLD
+        ws3.row_dimensions[rr].height = 24
+
+    chart_start_r = diag_hdr_r + len(diag_rows) + 2
+    w_lc = LineChart()
+    w_lc.title = f"{ticker} 최근 6주 주봉 종가 vs 20일선(SMA20)"
+    w_lc.add_data(Reference(ws3, min_col=6, min_row=3, max_row=w_last_row), titles_from_data=True)
+    w_lc.add_data(Reference(ws3, min_col=11, min_row=3, max_row=w_last_row), titles_from_data=True)
+    w_lc.set_categories(Reference(ws3, min_col=1, min_row=4, max_row=w_last_row))
+    w_lc.width, w_lc.height = 21, 8
+    ws3.add_chart(w_lc, f"A{chart_start_r}")
+
+    w_vc = BarChart()
+    w_vc.title = f"{ticker} 최근 6주 주봉 거래량"
+    w_vc.legend = None
+    w_vc.add_data(Reference(ws3, min_col=8, min_row=3, max_row=w_last_row), titles_from_data=True)
+    w_vc.set_categories(Reference(ws3, min_col=1, min_row=4, max_row=w_last_row))
+    w_vc.width, w_vc.height = 21, 8
+    ws3.add_chart(w_vc, f"A{chart_start_r + 16}")
+
+    for i, w in enumerate([22, 15, 11, 11, 11, 11, 11, 14, 11, 12, 12, 44], start=1):
+        ws3.column_dimensions[get_column_letter(i)].width = w
+
+    run_qa_gate(wb, target_date, stock_name=ticker, is_individual=True)
+    safe_ticker = re.sub(r'[\\/:*?"<>|]', "_", ticker)
+    out_path = f"{target_date}_{safe_ticker}_스크리닝분석.xlsx"
+    wb.save(out_path)
+    inject_cached_values(out_path, cache_map)
+    verify_individual_post_save(out_path)
+    return out_path
+
+
+# ==============================================================================
+# 6. Pre-Flight & Post-Save 6단계 자동 검토 게이트
+# ==============================================================================
+def extract_chart_title(ch) -> str:
+    t = getattr(ch, "title", None)
+    if t is None:
+        return ""
+    if isinstance(t, str):
+        return t
+    try:
+        return t.tx.rich.p[0].r[0].t
+    except Exception:
+        return ""
+
+
+def run_qa_gate(wb: openpyxl.Workbook, target_date: str, stock_name: str | None = None, is_individual: bool = False):
+    forbidden_terms = ["닉슈미트", "닉 슈미트", "Nick Schmidt"]
+    if is_individual:
+        forbidden_terms.extend(["4주선", "10주선"])
+        expected = ["1_종합_스크리닝_대시보드", "2_타점시나리오_사이징", "3_주봉_3주타이트", "4_일별시세_원장"]
+        assert wb.sheetnames == expected, f"[Gate 1 FAIL] 시트명 불일치: {wb.sheetnames}"
+        assert wb["4_일별시세_원장"].max_column == 16, f"[Gate 1 FAIL] 4번 탭 열 수 오류: {wb['4_일별시세_원장'].max_column}"
+
+    for sheet in wb.worksheets:
+        for row in sheet.iter_rows(values_only=True):
+            for val in row:
+                if isinstance(val, str):
+                    for ft in forbidden_terms:
+                        assert ft not in val, f"[Gate 5 FAIL] 금지어 '{ft}' 발견 ({sheet.title}): {val}"
+                    if is_individual and sheet.title == "4_일별시세_원장":
+                        for ban4 in ("개인", "기관", "외국인", "기타법인"):
+                            assert ban4 not in val, f"[Gate 5 FAIL] 4번 탭 수급 잔존 텍스트 '{ban4}': {val}"
+        for ch in sheet._charts:
+            title_txt = extract_chart_title(ch)
+            for ft in forbidden_terms:
+                assert ft not in title_txt, f"[Gate 5 FAIL] 차트 제목 금지어 '{ft}': {title_txt}"
+            if sheet.title == "3_피드백_대시보드":
+                assert target_date in title_txt, f"[QA FAIL] 차트 제목에 당일 날짜({target_date}) 누락: {title_txt}"
+            if stock_name:
+                assert stock_name in title_txt, f"[QA FAIL] 차트 제목에 티커({stock_name}) 누락: {title_txt}"
+
+    if is_individual:
+        total_charts = sum(len(s._charts) for s in wb.worksheets)
+        assert total_charts == 4, f"[Gate 6 FAIL] 차트 수 오류: {total_charts} (기대: 4)"
+
+
+def verify_individual_post_save(xlsx_path: str):
+    """저장 및 XML <v> 캐시 주입 직후 Gate 3·4 무결성 검증"""
+    NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     with zipfile.ZipFile(xlsx_path, "r") as zf:
         for name in zf.namelist():
             if name.startswith("xl/worksheets/sheet") and name.endswith(".xml"):
                 root = ET.fromstring(zf.read(name))
-                ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-                for c in root.findall(".//m:c", ns):
-                    f_el = c.find("m:f", ns)
-                    if f_el is not None:
-                        v_el = c.find("m:v", ns)
+                for c in root.findall(".//m:c", NS):
+                    if c.find("m:f", NS) is not None:
+                        v_el = c.find("m:v", NS)
                         assert v_el is not None and v_el.text not in (None, ""), (
-                            f"[Gate 3 FAIL] 캐시 누락: {name} {c.attrib.get('r')}"
+                            f"[Gate 3 FAIL] XML <v> 캐시 누락: {xlsx_path} {name} {c.attrib.get('r')}"
                         )
 
-    # Gate 4: data_only=True 오류값 0개 & 3번 주봉 탭 숫자 확인
+    wb_v = openpyxl.load_workbook(xlsx_path, data_only=True)
     err_tokens = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!"}
-    for sname in expected_sheets:
-        ws_v = wb_v[sname]
-        for row in ws_v.iter_rows(min_row=1, max_row=ws_v.max_row, min_col=1, max_col=ws_v.max_column):
-            for cell in row:
-                if isinstance(cell, MergedCell):
-                    continue
-                assert cell.value is not None, f"[Gate 4 FAIL] data_only None: {sname}!{cell.coordinate}"
-                assert str(cell.value) not in err_tokens, (
-                    f"[Gate 4 FAIL] 수식 오류: {sname}!{cell.coordinate}={cell.value}"
-                )
-    ws3_v = wb_v["3_주봉_3주타이트"]
-    for r in range(3, ws3_v.max_row + 1):
-        for c in range(2, 11):
-            val = ws3_v.cell(r, c).value
-            assert isinstance(val, (int, float)), f"[Gate 4 FAIL] 주봉 숫자 누락: R{r}C{c}={val}"
-
-    # Gate 5: 금지어·구 이평선·수급 텍스트 0건
-    banned_global = ["닉슈미트", "닉 슈미트", "Nick Schmidt", "4주선", "10주선"]
-    banned_ws4 = ["개인", "기관", "외국인", "기타법인"]
-    for sname in expected_sheets:
-        ws = wb_f[sname]
+    for ws in wb_v.worksheets:
         for row in ws.iter_rows(values_only=True):
             for val in row:
-                if val is None:
-                    continue
-                s = str(val)
-                for b in banned_global:
-                    assert b not in s, f"[Gate 5 FAIL] 금지어 발견({b}): {sname}"
-                if sname == "4_일별시세_원장":
-                    for b4 in banned_ws4:
-                        assert b4 not in s, f"[Gate 5 FAIL] 수급 잔존 텍스트({b4}): {sname}"
+                if isinstance(val, str):
+                    assert val not in err_tokens, f"[Gate 4 FAIL] 수식 오류({ws.title}): {val}"
 
-    # Gate 6: 차트 4종 탑재 확인
-    total_charts = sum(len(wb_f[s]._charts) for s in expected_sheets)
-    assert total_charts == 4, f"[Gate 6 FAIL] 차트 수 오류: {total_charts} (기대: 4)"
-    print(f"[PASS] 6단계 자동 검토 게이트 통과: {os.path.basename(xlsx_path)}")
-
-
-# ---------------------------------------------------------
-# 4. 종합 스크리닝 엑셀 생성
-# ---------------------------------------------------------
-def style_table(ws, max_row, max_col, header_row=2):
-    for r in range(1, max_row + 1):
-        for c in range(1, max_col + 1):
-            cell = ws.cell(r, c)
-            cell.border = BORDER_ALL
-            if r == 1:
-                cell.font = Font(name="Malgun Gothic", size=12, bold=True, color="FFFFFF")
-                cell.fill = FILL_HEADER
-                cell.alignment = Alignment(horizontal="left", vertical="center")
-            elif r == header_row:
-                cell.font = FONT_HEADER
-                cell.fill = FILL_HEADER
-                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-            else:
-                cell.font = FONT_REG
-                cell.alignment = Alignment(vertical="center")
-    for c in range(1, max_col + 1):
-        col_letter = get_column_letter(c)
-        max_len = max(
-            (len(str(ws.cell(r, c).value or "")) for r in range(header_row, max_row + 1)),
-            default=10,
-        )
-        ws.column_dimensions[col_letter].width = min(max(max_len + 4, 11), 32)
+    ws3_v = wb_v["3_주봉_3주타이트"]
+    for r in range(4, 10):
+        lbl = ws3_v.cell(r, 1).value
+        if not lbl or str(lbl).startswith("최근 3주"):
+            break
+        for c in range(3, 12):
+            v = ws3_v.cell(r, c).value
+            assert isinstance(v, (int, float)), f"[Gate 4 FAIL] 주봉 숫자 누락: R{r}C{c}={v}"
+    print(f" -> [PASS] 6단계 자동 검토 게이트 통과: {xlsx_path}")
 
 
-def build_summary_excel(
-    trade_date: str,
-    source_label: str,
-    bench_info: dict,
-    items: list[dict],
-    account_usd: float,
-    risk_pct: float,
-) -> str:
-    wb = openpyxl.Workbook()
-
-    # Sheet 0: 시장진단 및 포스처
-    ws0 = wb.active
-    ws0.title = "0_시장진단_포스처"
-    ws0.append([f"추세추종 v3 — {trade_date} 미국장(S&P 500) 시장 환경 진단 및 섹터 건강도", "-", "-", "-", "-"])
-    ws0.merge_cells("A1:E1")
-    ws0.append(["구분", "지표/섹터명", "수치/상태", "판정 기준", "메모"])
-    ws0.append([
-        "S&P 500 지수",
-        "^GSPC 종가",
-        bench_info["close"],
-        f"전일 대비 {bench_info['chg_pct']*100:+.2f}%",
-        source_label,
-    ])
-    ws0.append([
-        "이동평균 정배열",
-        "SMA20 / SMA50 / SMA150",
-        f"{bench_info['sma20']} / {bench_info['sma50']} / {bench_info['sma150']}",
-        "종가 > SMA50 > SMA150",
-        bench_info["trend_status"],
-    ])
-    ws0.append([
-        "+3% 상승 종목 수",
-        "S&P 500 +3%↑",
-        len(items),
-        f"A군 {sum(1 for x in items if x['group'] == 'A군(타점대기)')}종목",
-        f"계좌 ${account_usd:,.0f} / 리스크 {risk_pct*100:.2f}%",
-    ])
-
-    sector_map = {}
-    for x in items:
-        sector_map.setdefault(x["sector"], []).append(x)
-    for sec, lst in sorted(sector_map.items(), key=lambda kv: len(kv[1]), reverse=True):
-        a_cnt = sum(1 for i in lst if i["group"] == "A군(타점대기)")
-        above50 = sum(1 for i in lst if i["close"] > i["sma50"]) / len(lst)
-        status = (
-            "건강(Green)"
-            if a_cnt >= 2 or above50 >= 0.7
-            else ("보통(Yellow)" if above50 >= 0.5 else "주의(Red)")
-        )
-        ws0.append(["섹터 군집", f"{sec} ({len(lst)}종목)", f"50일선 상회 {above50*100:.0f}%", f"A군 {a_cnt}종목", status])
-    style_table(ws0, ws0.max_row, 5, header_row=2)
-
-    # Sheet 1: 일일 스크리닝
-    ws1 = wb.create_sheet(f"1_일일스크리닝_{trade_date.replace('-', '')[4:]}")
-    headers = [
-        "기준일", "티커", "종목명", "섹터", "종가($)", "등락률", "고가($)", "저가($)", "52주 고가($)",
-        "거래대금($M)", "52주 고점대비", "당일 DCR", "정배열(50>150)", "자동 분류",
-        "ADR%(20일)", "U/D Vol(50일)", "RSNH(26주)", "50일선 ATR이격", "지표점수",
-        "예상 진입가($)", "예상 손절가($)", "예상 손절폭", "권장 수량(주)", "최종 진입 판정", "메모",
-    ]
-    ws1.append(
-        [f"추세추종 v3 — {trade_date} S&P 500 +3% 이상 상승 종목 스크리닝 ({source_label})"]
-        + ["-"] * (len(headers) - 1)
-    )
-    ws1.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
-    ws1.append(headers)
-
-    if not items:
-        ws1.append([trade_date, "-", "해당일 +3% 이상 상승 종목 없음"] + ["-"] * (len(headers) - 3))
-    else:
-        for idx, x in enumerate(items, start=3):
-            qty_risk = math.floor((account_usd * risk_pct) / max(x["entry_px"] - x["stop_px"], 0.01))
-            qty_cap = math.floor((account_usd * MAX_WEIGHT_PCT) / max(x["entry_px"], 0.01))
-            rec_qty = min(qty_risk, qty_cap) if x["final_grade"] in ("최우선진입(S)", "진입가능(A)") else 0
-            row = [
-                x["trade_date"], x["ticker"], x["name"], x["sector"], x["close"], x["chg_pct"],
-                x["high"], x["low"], x["high_52w"], x["dollar_vol_m"],
-                f"=(E{idx}-I{idx})/I{idx}",
-                f"=IF(G{idx}>H{idx},(E{idx}-H{idx})/(G{idx}-H{idx}),0.5)",
-                x["stage2"], x["group"], x["adr20"], x["ud_ratio"], x["rsnh"], x["atr_ext"],
-                f'=IF(AND(O{idx}>=0.035,O{idx}<=0.08),1,0)+IF(P{idx}>=1.2,1,0)+IF(Q{idx}="Y",1,0)+IF(R{idx}<=5,1,0)',
-                x["entry_px"], x["stop_px"], f"=(T{idx}-U{idx})/T{idx}", rec_qty, x["final_grade"],
-                f"{x['reason']} | 거래량 50일평균 대비 {x['vol_ratio']}배",
-            ]
-            ws1.append(row)
-            ws1.cell(idx, 6).number_format = "+0.00%;-0.00%;0.00%"
-            ws1.cell(idx, 11).number_format = "0.0%"
-            ws1.cell(idx, 12).number_format = "0.0%"
-            ws1.cell(idx, 15).number_format = "0.0%"
-            ws1.cell(idx, 22).number_format = "0.0%"
-
-    style_table(ws1, ws1.max_row, len(headers), header_row=2)
-    path = os.path.join(OUTPUT_DIR, f"{trade_date}_SP500_추세추종_v3_스크리닝.xlsx")
-    wb.save(path)
-    return recalculate_with_libreoffice(path)
-
-
-# ---------------------------------------------------------
-# 5. A군 S/A등급 개별 종목 고정 4시트 엑셀 생성
-# ---------------------------------------------------------
-def build_individual_excel(item: dict, account_usd: float, risk_pct: float) -> str:
-    wb = openpyxl.Workbook()
-    df = item["df"].copy()
-    t = item["ticker"]
-    td = item["trade_date"]
-
-    # 시트 4: 4_일별시세_원장 (A~P 16열 고정, 수급 열 제외)
-    ws4 = wb.create_sheet("4_일별시세_원장")
-    cols_16 = [
-        "일자", "시가($)", "고가($)", "저가($)", "종가($)", "등락률", "거래량",
-        "거래대금($M)", "20일선(SMA20)", "50일선(SMA50)", "150일선(SMA150)",
-        "ATR14($)", "ADR20", "DCR", "50일선 ATR이격", "50일 평균거래량비",
-    ]
-    ws4.append([f"{t} ({item['name']}) 일별 시세 및 기술지표 원장 (A~P 16열 고정)"] + ["-"] * 15)
-    ws4.merge_cells("A1:P1")
-    ws4.append(cols_16)
-
-    for dt_idx, row in df.iterrows():
-        c = float(row["Close"])
-        v = float(row["Volume"])
-        s20 = float(row["SMA20"]) if pd.notna(row["SMA20"]) else c
-        s50 = float(row["SMA50"]) if pd.notna(row["SMA50"]) else c
-        s150 = float(row["SMA150"]) if pd.notna(row["SMA150"]) else c
-        atr = (
-            float(row["ATR14"])
-            if pd.notna(row["ATR14"]) and row["ATR14"] > 0
-            else max(float(row["High"] - row["Low"]), 0.01)
-        )
-        adr = float(row["ADR20"]) if pd.notna(row["ADR20"]) else 0.0
-        vma = float(row["VolMA50"]) if pd.notna(row["VolMA50"]) and row["VolMA50"] > 0 else max(v, 1.0)
-        chg = float(row["ChgPct"]) if pd.notna(row["ChgPct"]) else 0.0
-        ws4.append([
-            dt_idx.strftime("%Y-%m-%d"), round(float(row["Open"]), 2), round(float(row["High"]), 2),
-            round(float(row["Low"]), 2), round(c, 2), round(chg, 4), int(v),
-            round(c * v / 1e6, 2), round(s20, 2), round(s50, 2), round(s150, 2),
-            round(atr, 2), round(adr, 4), round(float(row["DCR"]), 4),
-            round((c - s50) / atr, 2), round(v / vma, 2),
-        ])
-    style_table(ws4, ws4.max_row, 16, header_row=2)
-
-    # 시트 3: 3_주봉_3주타이트 (전 행 숫자 기입, 공란 0개)
-    ws3 = wb.create_sheet("3_주봉_3주타이트")
-    wk = df.resample("W-FRI").agg({
-        "Open": "first", "High": "max", "Low": "min", "Close": "last",
-        "Volume": "sum", "SMA20": "last", "SMA50": "last",
-    }).dropna().tail(16)
-    ws3.append([f"{t} 주봉 구조 · 20일선(SMA20)/50일선(SMA50) 추세 · 3주 타이트 분석 ({td})"] + ["-"] * 10)
-    ws3.merge_cells("A1:K1")
-    ws3.append([
-        "주봉마감일", "주봉시가($)", "주봉고가($)", "주봉저가($)", "주봉종가($)",
-        "주간등락률", "주봉거래량", "WCR", "20일선(SMA20)", "50일선(SMA50)", "패턴판정",
-    ])
-    prev_wc = None
-    prev_wh, prev_wl = None, None
-    closes_hist = []
-    for w_dt, w_row in wk.iterrows():
-        wo, wh, wl, wc = (
-            float(w_row["Open"]), float(w_row["High"]),
-            float(w_row["Low"]), float(w_row["Close"]),
-        )
-        wchg = (wc - prev_wc) / prev_wc if prev_wc else 0.0
-        wcr = (wc - wl) / (wh - wl) if wh > wl else 0.5
-        closes_hist.append(wc)
-        pat = "일반추세"
-        if prev_wh is not None and wh <= prev_wh and wl >= prev_wl:
-            pat = "인사이드위크(IW)"
-        elif len(closes_hist) >= 3:
-            c3 = closes_hist[-3:]
-            if (max(c3) - min(c3)) / min(c3) <= 0.015:
-                pat = "3주타이트(3WT)"
-        ws3.append([
-            w_dt.strftime("%Y-%m-%d"), round(wo, 2), round(wh, 2), round(wl, 2), round(wc, 2),
-            round(wchg, 4), int(w_row["Volume"]), round(wcr, 4),
-            round(float(w_row["SMA20"]), 2), round(float(w_row["SMA50"]), 2), pat,
-        ])
-        prev_wc, prev_wh, prev_wl = wc, wh, wl
-    style_table(ws3, ws3.max_row, 11, header_row=2)
-
-    # 시트 1: 1_종합_스크리닝_대시보드
-    ws1 = wb.active
-    ws1.title = "1_종합_스크리닝_대시보드"
-    ws1.append([f"{t} ({item['name']}) — 추세추종 v3 종합 스크리닝 대시보드 ({td})"] + ["-"] * 5)
-    ws1.merge_cells("A1:F1")
-    ws1.append(["구분", "항목", "실측 수치", "통과 기준", "점수/상태", "세부 해석"])
-    ws1.append([
-        "기본정보", "종가 / 등락률", item["close"], f"{item['chg_pct']*100:+.2f}%",
-        item["group"], f"섹터: {item['sector']} | 거래대금 ${item['dollar_vol_m']}M",
-    ])
-    ws1.append([
-        "추세구조", "20일선(SMA20) / 50일선(SMA50)", item["sma20"],
-        f"SMA50 ${item['sma50']} / SMA150 ${item['sma150']}",
-        item["stage2"], f"52주 고점대비 {item['from_52w_high']*100:.1f}% | DCR {item['dcr']*100:.1f}%",
-    ])
-    ws1.append(["4대 지표 ①", "ADR% (20일)", item["adr20"], "3.5% ~ 8.0%", "=IF(AND(C5>=0.035,C5<=0.08),1,0)", "탄력성 및 8% 손절 적합성"])
-    ws1.append(["4대 지표 ②", "50일 U/D 거래량비", item["ud_ratio"], "1.20 이상", "=IF(C6>=1.2,1,0)", f"상승 {item['up_vol']:,} / 하락 {item['dn_vol']:,}"])
-    ws1.append(["4대 지표 ③", "RSNH (26주 RS 신고가)", item["rsnh"], "Y (신고가)", '=IF(C7="Y",1,0)', "S&P 500(^GSPC) 대비 26주 상대강도"])
-    ws1.append(["4대 지표 ④", "50일선(SMA50) ATR 이격도", item["atr_ext"], "5.0배 이하(7배 차단)", "=IF(C8<=5,1,0)", f"ATR14 ${item['atr14']} | 1차목표(7ATR) ${round(item['sma50']+7*item['atr14'], 2)}"])
-    ws1.append(["종합 판정", "4대 지표 합계 / 등급", "=SUM(E5:E8)", "3점↑ S / 2점 A", item["final_grade"], "시트 2 조건부 타점 및 8% 손절 준수"])
-    style_table(ws1, ws1.max_row, 6, header_row=2)
-
-    # 시트 2: 2_타점시나리오_사이징
-    ws2 = wb.create_sheet("2_타점시나리오_사이징")
-    ws2.append([f"{t} 조건부 진입 타점 · 1%/0.5R 리스크 사이징 · 25% 비중 상한 ({td})"] + ["-"] * 9)
-    ws2.merge_cells("A1:J1")
-    ws2.append(["파라미터", "설정값", "단위", "설명", "시나리오 참고", "값", "단위2", "트레일링 기준", "기준가($)", "비고"])
-    ws2.append(["총 계좌 평가액", account_usd, "USD", "투자금 입력", "허용 손실금(1R)", "=B3*B4", "USD", "20일선(SMA20)", item["sma20"], "초강세 주도주 스탑"])
-    ws2.append(["적용 리스크 비율", risk_pct, "비율", "Step2 0.5% / Step3~5 1.0%", "최대 비중 상한", MAX_WEIGHT_PCT, "비율", "50일선(SMA50)", item["sma50"], "일반 중기 주도주 스탑"])
-    ws2.append(["시나리오 구분", "진입가($)", "초기손절가($)", "손절폭", "8% 판정", "권장수량(주)", "투입금($)", "계좌비중", "+1R 본절가($)", "+2R 목표가($)"])
-
-    scenarios = [
-        ("① 당일 종가 추격 + 저가 손절", item["close"], item["low"]),
-        ("② 당일 고점 돌파 (IW/돌파)", item["entry_px"], item["stop_px"]),
-        ("③ 단기 -4% 눌림 재시험 (S/R Flip)", round(item["close"] * 0.96, 2), round(item["close"] * 0.96 * 0.925, 2)),
-    ]
-    for s_idx, (label, ep, sp) in enumerate(scenarios, start=6):
-        ws2.append([
-            label, ep, sp,
-            f"=(B{s_idx}-C{s_idx})/B{s_idx}",
-            f'=IF(D{s_idx}>0.08,"추격금지(8%초과)","진입가능")',
-            f"=IF(D{s_idx}>0.08,0,MIN(INT($F$3/MAX(B{s_idx}-C{s_idx},0.01)),INT(($B$3*$F$4)/B{s_idx})))",
-            f"=B{s_idx}*F{s_idx}",
-            f"=G{s_idx}/$B$3",
-            f"=B{s_idx}+(B{s_idx}-C{s_idx})",
-            f"=B{s_idx}+2*(B{s_idx}-C{s_idx})",
-        ])
-    style_table(ws2, ws2.max_row, 10, header_row=5)
-
-    # 시트 순서 고정: [1, 2, 3, 4]
-    wb._sheets = [ws1, ws2, ws3, ws4]
-
-    # 차트 4종 탑재 (Gate 6)
-    ch1 = BarChart()
-    ch1.title = f"{t} 4대 핵심 선별지표 점수"
-    ch1.legend = None
-    ch1.add_data(Reference(ws1, min_col=5, min_row=5, max_row=8), titles_from_data=False)
-    ch1.set_categories(Reference(ws1, min_col=2, min_row=5, max_row=8))
-    ws1.add_chart(ch1, "A11")
-
-    ch2 = BarChart()
-    ch2.title = f"{t} 시나리오별 투입금($)"
-    ch2.add_data(Reference(ws2, min_col=7, min_row=5, max_row=8), titles_from_data=True)
-    ch2.set_categories(Reference(ws2, min_col=1, min_row=6, max_row=8))
-    ws2.add_chart(ch2, "A10")
-
-    ch3 = LineChart()
-    ch3.title = f"{t} 주봉 종가 및 20일선(SMA20)/50일선(SMA50)"
-    ch3.add_data(Reference(ws3, min_col=5, min_row=2, max_row=ws3.max_row), titles_from_data=True)
-    ch3.add_data(Reference(ws3, min_col=9, max_col=10, min_row=2, max_row=ws3.max_row), titles_from_data=True)
-    ch3.set_categories(Reference(ws3, min_col=1, min_row=3, max_row=ws3.max_row))
-    ws3.add_chart(ch3, "M2")
-
-    ch4 = LineChart()
-    ch4.title = f"{t} 일별 종가 · 20일선(SMA20) · 50일선(SMA50)"
-    ch4.add_data(Reference(ws4, min_col=5, min_row=2, max_row=ws4.max_row), titles_from_data=True)
-    ch4.add_data(Reference(ws4, min_col=9, max_col=10, min_row=2, max_row=ws4.max_row), titles_from_data=True)
-    ch4.set_categories(Reference(ws4, min_col=1, min_row=3, max_row=ws4.max_row))
-    ws4.add_chart(ch4, "R2")
-
-    path = os.path.join(OUTPUT_DIR, f"{td}_{t}_스크리닝분석.xlsx")
-    wb.save(path)
-    recalculate_with_libreoffice(path)
-    audit_individual_workbook(path)
-    return path
-
-
-# ---------------------------------------------------------
-# 6. GAS 웹앱 경유 구글 드라이브 자동 업로드
-# ---------------------------------------------------------
-def upload_xlsx_via_gas(file_path: str, date_str: str, root_folder_id: str) -> None:
-    gas_url = os.getenv("GAS_WEBAPP_URL", "").strip()
-    gas_secret = os.getenv("GAS_SECRET", "").strip()
-    if not gas_url or not gas_secret:
-        raise RuntimeError("GAS_WEBAPP_URL 또는 GAS_SECRET 시크릿이 비어 있습니다.")
-
-    fname = os.path.basename(file_path)
-    with open(file_path, "rb") as f:
-        b64_data = base64.b64encode(f.read()).decode("utf-8")
-
-    payload = {
-        "action": "upload",
-        "secret": gas_secret,
-        "root_folder_id": root_folder_id,
-        "date_str": date_str,
-        "filename": fname,
-        "content_base64": b64_data,
-    }
-
-    resp = requests.post(gas_url, json=payload, timeout=90)
-    resp.raise_for_status()
-
-    try:
-        res_json = resp.json()
-    except ValueError:
-        raise RuntimeError(f"GAS 웹앱이 JSON이 아닌 응답을 반환했습니다: {resp.text[:200]}")
-
-    if res_json.get("ok") is False or "error" in res_json:
-        raise RuntimeError(f"GAS 업로드 실패 ({fname}): {res_json}")
-
-    print(f"[GAS UPLOADED] {fname} -> {res_json}")
-
-
-# ---------------------------------------------------------
-# 7. 메인 실행
-# ---------------------------------------------------------
+# ==============================================================================
+# 7. 메인 실행 함수
+# ==============================================================================
 def main():
+    print("=== 추세추종 v3 미국장(S&P 500 +3%↑) 일일 자동 스크리닝 시작 ===")
     if not should_run_now():
         print("[SKIP] 뉴욕 정규장 마감 직후(16:15~17:15 ET) 구간이 아니므로 종료합니다.")
         return
 
-    account_usd = float(os.getenv("ACCOUNT_USD", "10000"))
-    risk_pct = float(os.getenv("RISK_PCT", "0.005"))
-    root_folder_id = os.getenv("GOOGLE_DRIVE_FOLDER_ID", "").strip()
-    if not root_folder_id:
-        raise RuntimeError("GOOGLE_DRIVE_FOLDER_ID 시크릿이 설정되어 있지 않습니다.")
+    target_date, spx_df, ixic_df = check_us_market_open_and_get_date()
+    print(f"[기준 미국 거래일 확정] {target_date}")
 
-    # 벤치마크(^GSPC) 다운로드 및 미국장 휴장일 체크
-    bench_df = yf.download("^GSPC", period="1y", auto_adjust=False, progress=False)
-    if isinstance(bench_df.columns, pd.MultiIndex):
-        bench_df.columns = bench_df.columns.get_level_values(0)
-    bench_df = bench_df.dropna(subset=["Close"])
-    latest_date = bench_df.index[-1].strftime("%Y-%m-%d")
-    today_et = datetime.now(ET_TZ).strftime("%Y-%m-%d")
+    print("[1/4] Finviz S&P 500 Map 기준 +3% 이상 상승 종목 수집 중...")
+    raw_cands, source_label = fetch_sp500_up3_candidates(target_date)
+    print(f" -> 수집 완료: {len(raw_cands)}종목 ({source_label})")
 
-    if os.getenv("FORCE_RUN", "false").lower() != "true" and latest_date != today_et:
-        print(f"[SKIP] 미국장 휴장일({today_et}, 최근 거래일: {latest_date})이므로 종료합니다.")
-        return
-
-    b_close = round(float(bench_df["Close"].iloc[-1]), 2)
-    b_prev = float(bench_df["Close"].iloc[-2])
-    b_s20 = round(float(bench_df["Close"].rolling(20).mean().iloc[-1]), 2)
-    b_s50 = round(float(bench_df["Close"].rolling(50).mean().iloc[-1]), 2)
-    b_s150 = round(float(bench_df["Close"].rolling(150).mean().iloc[-1]), 2)
-    bench_info = {
-        "close": b_close,
-        "chg_pct": (b_close - b_prev) / b_prev,
-        "sma20": b_s20,
-        "sma50": b_s50,
-        "sma150": b_s150,
-        "trend_status": "정배열(강세)" if b_close > b_s50 > b_s150 else "조정/혼조(주의)",
-    }
-
-    sp500_meta = fetch_sp500_meta_from_wiki()
-    candidates, source_label = fetch_up3_tickers_with_fallback(sp500_meta)
-    print(f"[INFO] {latest_date} S&P500 +3%↑ 선별 종목 수: {len(candidates)} ({source_label})")
-
+    print("[2/4] 개별 종목 추세추종 v3 지표 실측 · 실적발표 점검 · 4분류 중...")
     analyzed = []
-    for c in candidates:
+    for c in raw_cands:
         try:
-            df = yf.download(c["yf_ticker"], period="1y", auto_adjust=False, progress=False)
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
-            res = compute_indicators(df, bench_df)
-            if not res:
-                continue
-            res["ticker"] = c["ticker"]
-            res["name"] = c["name"]
-            res["sector"] = c["sector"]
-            analyzed.append(res)
+            res = analyze_single_us_stock(c, spx_df, target_date)
+            if res is not None:
+                analyzed.append(res)
         except Exception as e:
-            print(f"[WARN] {c['ticker']} 분석 실패: {e}")
+            print(f" -> [경고] {c['ticker']} 분석 실패 스킵: {e}")
+        time.sleep(0.1)
 
-    analyzed.sort(key=lambda x: (x["group"] != "A군(타점대기)", -x["score"], -x["chg_pct"]))
+    analyzed.sort(key=lambda x: -x["chg_pct"])
+    all_a_stocks = [s for s in analyzed if s["group"] == "A군(타점대기)"]
+    print(f" -> 분석 완료: 총 {len(analyzed)}종목 (A군 {len(all_a_stocks)}종목)")
 
-    files_to_upload = [
-        build_summary_excel(latest_date, source_label, bench_info, analyzed, account_usd, risk_pct)
+    prev_entries = load_latest_us_journal_via_gas(target_date)
+    updated_entries = update_us_journal_entries(prev_entries, all_a_stocks, target_date)
+
+    print("[3/4] 5시트 메인 보고서 + A군 개별 4시트 엑셀 생성 · XML 캐시 주입 · QA 검증 중...")
+    generated_files = [
+        build_us_main_workbook(target_date, source_label, analyzed, updated_entries, spx_df, ixic_df)
     ]
+    for st in all_a_stocks:
+        generated_files.append(build_us_individual_a_workbook(st, target_date))
 
-    # A군 중 S/A등급 종목은 고정 4시트 개별 스크리닝 엑셀 자동 생성 및 6단계 검증
-    for item in analyzed:
-        if item["group"] == "A군(타점대기)" and item["final_grade"] in ("최우선진입(S)", "진입가능(A)"):
-            files_to_upload.append(build_individual_excel(item, account_usd, risk_pct))
+    date_folder = f"{target_date}_US"
+    print(f"[4/4] Google Drive ({date_folder} 폴더) 업로드 중 (Apps Script 웹 앱)...")
+    for fp in generated_files:
+        link = upload_xlsx_via_gas(date_folder, fp)
+        print(f" -> 업로드 완료: {fp} | {link}")
 
-    date_folder_name = f"{latest_date}_US"
-    for fpath in files_to_upload:
-        upload_xlsx_via_gas(fpath, date_folder_name, root_folder_id)
-
-    print(f"[DONE] 총 {len(files_to_upload)}개 파일 GAS 업로드 완료 ({date_folder_name})")
+    print(f"=== 완료! 총 {len(generated_files)}개 파일 생성 및 업로드 성공 (A군 {len(all_a_stocks)}종목) ===")
 
 
 if __name__ == "__main__":
